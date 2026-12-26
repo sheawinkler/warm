@@ -116,7 +116,7 @@ The [quickstart guide](docs/quickstart.md) covers the HTTP clients for `warm-ser
 
 | Registry | Package | Use it for |
 |---|---|---|
-| npm | **[`warm-memory`](https://www.npmjs.com/package/warm-memory)** (this package) | Native engine for Node.js: local document search and vector-symbolic memory, in process, with LangChain.js, Mastra, OpenAI Agents and Vercel AI SDK adapters as subpath exports |
+| npm | [`warm-memory`](https://www.npmjs.com/package/warm-memory) | Native engine for Node.js: local document search and vector-symbolic memory, in process, with LangChain.js, Mastra, OpenAI Agents and Vercel AI SDK adapters as subpath exports |
 | npm | [`warm-sdk`](https://www.npmjs.com/package/warm-sdk) | HTTP client for a running WARM service |
 | npm | [`warm-mcp`](https://www.npmjs.com/package/warm-mcp) | MCP server launcher: persistent local memory for MCP clients |
 | npm | [`@writerslogic/warm-claude-tool`](https://www.npmjs.com/package/@writerslogic/warm-claude-tool) | Backend for Anthropic's client-side memory tool (`memory_20250818`) |
@@ -126,7 +126,7 @@ The [quickstart guide](docs/quickstart.md) covers the HTTP clients for `warm-ser
 | PyPI | [`warm-integrations`](https://pypi.org/project/warm-integrations/) | Agent and RAG framework adapters for Python |
 | PyPI | [`warm-mcp`](https://pypi.org/project/warm-mcp/) | MCP server launcher for Python environments |
 | PyPI | [`warm-claude-tool`](https://pypi.org/project/warm-claude-tool/) | Backend for Anthropic's client-side memory tool (`memory_20250818`) |
-| crates.io | [`warm-rust`](https://crates.io/crates/warm-rust) | The Rust engine and library |
+| crates.io | **[`warm-rust`](https://crates.io/crates/warm-rust)** (this package) | The Rust engine and library |
 
 The PyPI project `warm-memory` is an unrelated third-party package. WARM's Node.js engine is the npm package `warm-memory`; its Python binding is `warm-python`.
 
@@ -161,8 +161,8 @@ In [open-vdbbench](https://github.com/infino-ai/open-vdbbench), which Infino run
 - One writer per store; a second writing process fails at open with a lock error naming the holder.
   Any number of read-only readers open the same store beside the writer
   ([one writer, many readers](docs/reference/concurrency.md)).
-- Sketches and term counts are not encryption, and `storeText: false` is not a privacy control
-  ([security](docs/security.md)).
+- Sketches and term counts are not encryption, and `storeText: false` is not a privacy control:
+  the term dictionary decodes to every stemmed term ([security](docs/security.md)).
 - Capacity numbers are sweeps over a tested range, not guarantees.
 - Benchmarks are single machines; conditions are in each results file.
 

@@ -21,7 +21,7 @@ fn parallel_install_matches_serial_install_list_for_list() {
             })
             .collect();
         let mut runs: Vec<TermRun<'_>> = Vec::new();
-        for name in names.iter().take(1500 + 400 * batch) {
+        for name in names.iter().take(3000 + 160 * batch) {
             if next() % 4 == 0 {
                 continue;
             }
@@ -62,8 +62,8 @@ fn parallel_install_matches_serial_install_list_for_list() {
             assert!(!serial.free.is_empty());
             assert_eq!(serial.free, parallel.free);
         }
-        serial.install_runs(&runs, &word_counts, false);
-        parallel.install_runs(&runs, &word_counts, true);
+        serial.install_runs(&borrowed(&runs), &word_counts, false);
+        parallel.install_runs(&borrowed(&runs), &word_counts, true);
         parallel.assert_valid();
         assert_eq!(serial.lists.len(), parallel.lists.len());
         for (id, (a, b)) in serial.lists.iter().zip(&parallel.lists).enumerate() {
@@ -79,6 +79,47 @@ fn parallel_install_matches_serial_install_list_for_list() {
         for name in &names {
             assert_eq!(serial.dictionary.get(name), parallel.dictionary.get(name));
         }
+    }
+}
+
+/// However many ranges scan a group, its merged lists are those of one scan.
+#[test]
+fn ranges_merge_into_the_lists_of_one_scan() {
+    use crate::core::documents::{prepare, StoredDocument};
+    let documents: Vec<StoredDocument> = (0..200usize)
+        .map(|i| {
+            let text = format!(
+                "shared {} word{} runs{}",
+                "again ".repeat(i % 4),
+                i % 23,
+                i % 61
+            );
+            let input = serde_json::from_value(serde_json::json!({
+                "id": format!("d{i:04}"), "text": text
+            }))
+            .unwrap();
+            prepare(input, 1024, None, Default::default()).unwrap()
+        })
+        .collect();
+    let chunks: Vec<(usize, &StoredChunk)> = documents
+        .iter()
+        .flat_map(|document| &document.chunks)
+        .enumerate()
+        .collect();
+    let word_counts: Vec<u32> = chunks.iter().map(|(_, c)| c.word_count as u32).collect();
+    let index = |range: usize| {
+        let mut postings = [PostingLists::default(), PostingLists::default()];
+        index_group(&mut postings, &chunks, &word_counts, range);
+        postings.map(|lists| {
+            lists.assert_valid();
+            let (terms, ends, lists) = lists.sorted_terms();
+            let entries: Vec<Vec<Posting>> = lists.iter().map(|l| l.iter().collect()).collect();
+            (terms, ends, entries)
+        })
+    };
+    let whole = index(chunks.len());
+    for range in [1, 7, 64, chunks.len() - 1] {
+        assert!(index(range) == whole, "ranges of {range} chunks");
     }
 }
 
@@ -766,6 +807,89 @@ fn for_each_matches_iter_across_packed_widths() {
                 list.for_each(|slot, frequency| visited.push((slot, frequency)));
                 assert_eq!(visited, list.iter().collect::<Vec<_>>());
                 assert_eq!(visited, run, "length {length} wide {wide}");
+            }
+        }
+    }
+}
+
+/// Chunks on one dictionary index by term id, others by hashing each term: each term's list is
+/// the same, with and without positions, in one form or both, and with a chunk that has no terms.
+#[test]
+fn shared_dictionary_chunks_index_like_unshared_ones() {
+    use crate::core::documents::packed_terms::StoredTerms;
+    use crate::core::documents::{prepare_with_options, EncodeMode, IngestOptions};
+    use crate::core::encoding::TextEncoder;
+    let mut state = 0x5eed_u64;
+    for (positions, count) in [(true, 40), (true, 700), (false, 700)] {
+        let documents: Vec<_> = (0..count)
+            .map(|id| {
+                let words: Vec<String> = (0..60)
+                    .map(|_| format!("term{}", xorshift64(&mut state) % 900))
+                    .collect();
+                let input = serde_json::from_value(serde_json::json!(
+                    {"id": id.to_string(), "text": words.join(" "), "chunkWords": 4096}
+                ));
+                let mut document = prepare_with_options(
+                    input.unwrap(),
+                    64,
+                    None,
+                    None,
+                    TextEncoder::default(),
+                    &IngestOptions {
+                        encode: EncodeMode::Lexical,
+                        positions: true,
+                        whole_document: true,
+                        unstemmed: id % 3 == 0,
+                    },
+                )
+                .unwrap();
+                let chunk = &mut document.chunks[0];
+                if !positions {
+                    chunk.terms.positions = None;
+                }
+                if id == 5 {
+                    chunk.terms = StoredTerms::default();
+                }
+                std::sync::Arc::new(document)
+            })
+            .collect();
+        let mut shared = documents.clone();
+        StoredTerms::share_documents(&mut shared.iter_mut().collect::<Vec<_>>());
+        let lengths = vec![60; 2 * count];
+        let index = |documents: &[std::sync::Arc<crate::core::documents::StoredDocument>]| {
+            let chunks: Vec<_> = documents
+                .iter()
+                .enumerate()
+                .map(|(at, document)| (2 * at, &document.chunks[0]))
+                .collect();
+            let mut lists = <[PostingLists; 2]>::default();
+            index_chunks(&mut lists, &chunks, &lengths);
+            lists
+        };
+        let (plain, by_id) = (index(&documents), index(&shared));
+        for (plain, by_id) in plain.iter().zip(&by_id) {
+            by_id.assert_valid();
+            assert!(plain.term_count() > 0);
+            assert_eq!(plain.lists.len(), by_id.lists.len());
+            for term in (0..900).map(|t| format!("term{t}")) {
+                let (Some(a), Some(b)) = (plain.get(&term), by_id.get(&term)) else {
+                    assert!(plain.get(&term).is_none() && by_id.get(&term).is_none());
+                    continue;
+                };
+                let (mut x, mut y) = (Vec::new(), Vec::new());
+                pack_checkpoint(a, &|_| 1, true, &mut x, None);
+                pack_checkpoint(b, &|_| 1, true, &mut y, None);
+                assert_eq!(x, y);
+                let ordinals = |list: &PostingList| {
+                    let mut cursor = list.iter();
+                    list.iter()
+                        .map(|(slot, _)| {
+                            cursor.advance(slot);
+                            cursor.ordinal()
+                        })
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(ordinals(a), ordinals(b));
             }
         }
     }

@@ -86,10 +86,14 @@ impl WarmCore {
                     | Mutation::EncodeDocument { .. }
                     | Mutation::AuditPending(_)
                     | Mutation::AuditAcknowledged { .. }
+                    | Mutation::Bookmark(_)
             ) {
                 self.image
                     .other_state
                     .store(true, std::sync::atomic::Ordering::Release);
+            }
+            if let Mutation::Document(document) = mutation {
+                self.journal_image.note(document);
             }
             let document_id = match (mutation, &prepared) {
                 (Mutation::Document(_), Prepared::Document { document, .. }) => {
@@ -116,7 +120,14 @@ impl WarmCore {
         if let Err(error) = self.install_documents(&mut pending) {
             failure.get_or_insert(error);
         }
-        failure.map_or(Ok(()), Err)
+        if let Some(error) = failure {
+            // The bookmark must never be ahead of the live documents.
+            return Err(error);
+        }
+        if let Some(Mutation::Bookmark(bookmark)) = batch.mutations.last() {
+            *self.bookmark.write() = Some(Arc::clone(bookmark));
+        }
+        Ok(())
     }
 
     /// Applies one mutation of a batch. The batch is already in the journal, so a failure
@@ -249,6 +260,8 @@ impl WarmCore {
             (Mutation::Derived { id, children }, _) => {
                 self.derived.write().insert(id.clone(), children.clone());
             }
+            // Installed by `apply_mutations`, last.
+            (Mutation::Bookmark(_), _) => {}
             (Mutation::DeleteDocument { id }, _) => {
                 self.remove_document_from_memory(id, shards)?;
             }

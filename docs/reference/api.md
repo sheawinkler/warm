@@ -2,7 +2,8 @@
 
 Generated reference lives under [API](../api/index.md): rustdoc for the Rust crate, typedoc for the
 embedded Node package, the HTTP contract from `openapi.json`, the C header and the Python SDK. This
-page says which surface to use and lists the Cargo features.
+page says which surface to use and lists the Cargo features; [operations by language](bindings.md)
+compares the names.
 
 ## Surfaces
 
@@ -13,7 +14,7 @@ page says which surface to use and lists the Cargo features.
 | HTTP (`warm-server`) | Multi-process or remote access, any language | `/api/v1/documents`, `/api/v1/query`, `/api/v1/search`, memory endpoints; see [server](../server/index.md) and [errors](../server/errors.md) |
 | JavaScript client (`warm-sdk` on npm) | Calling `warm-server` from JavaScript or TypeScript | `WarmClient`, `.memory` |
 | Python client (`warm-sdk` on PyPI) | Calling `warm-server` from Python | `WarmClient`, `.memory.remember_many`, `.memory.recall`, importers |
-| Python native (`warm-python`) | In-process vector indexes and phase vectors, and the `Warm` class from 0.7.0 | `writerslogic_warm.Warm` |
+| Python native (`warm-python`) | The same engine in Python, in process, with standalone vector indexes and phase vectors | `writerslogic_warm.Warm` |
 | MCP (`warm-mcp`) | Agent and editor integration | memory tools over stdio or streamable HTTP |
 | C ABI | Go, Java and .NET bindings | `hms1_*` symbols; check `hms1_abi_version()` |
 
@@ -43,6 +44,43 @@ read-only reader sees all of the batch or none of it, after a crash at any point
 - On disk the batch is one ordinary journal frame (`HMS-TXN-2` or `HMS-TXN-3`, whichever the
   store writes) holding the mutations in order. Those frames already carry any mix of document
   and delete mutations, so no format changes and any release that reads the store reads batches.
+  A batch with a bookmark is the exception, below.
+
+### Bookmarks
+
+An application that indexes another store can commit its position there with the batch that brings
+the index up to it. After a crash the index has both or neither.
+
+| Surface | Write | Read |
+|---|---|---|
+| Rust | `WarmCore::write_batch_bookmarked(Vec<BatchOp>, &IngestOptions, &[u8]) -> Vec<BatchResult>` | `WarmCore::bookmark() -> Option<Vec<u8>>` |
+| Node | `await sys.writeBatch(ops, buffer)` | `await sys.bookmark()` returns a `Buffer` or `null` |
+| Python | `warm.write_batch(ops, bookmark=b"...")` | `warm.bookmark()` returns `bytes` or `None` |
+| C | `hms1_store_write(store, delete_ids, n, documents, m, bookmark, len, deleted, chunk_counts)` | `hms1_store_bookmark` |
+| Go, Java, .NET, Swift, Kotlin | `Write` or `write_batch` with deletes, documents and a bookmark | `Bookmark` or `bookmark` |
+
+```rust
+let done = core.bookmark().map_or(0, |b| u64::from_be_bytes(b.try_into().unwrap()));
+for save in source.saves_after(done)? {
+    core.write_batch_bookmarked(save.ops, &IngestOptions::default(), &save.number.to_be_bytes())?;
+}
+```
+
+- A bookmark is at most 1024 bytes (`MAX_BOOKMARK_BYTES`), which count towards the 32 MiB. A
+  longer one fails with a batch-size error and writes nothing. WARM does not interpret, order or
+  log it.
+- With a bookmark the batch may have no operations, which moves the bookmark alone. A write
+  without one leaves the stored bookmark as it is.
+- It is in the batch's journal frame, under the same sync, and encrypted like the rest of it in an
+  encrypted store.
+- It is never ahead of the documents: read the bookmark first, and the documents read after it
+  reflect at least the batches up to it. A read-only store returns the one as of its last refresh.
+- Reopening, checkpoints, compaction, snapshots and copies of the store keep it. `warm-admin
+  reencode` builds a new store, which has none.
+- A purge keeps it and overwrites earlier ones with the journal it replaces. A purge that leaves
+  the store without documents drops it, so the application indexes from the start.
+- Releases up to 0.8.2 refuse to open a store that has a bookmark
+  ([file format](../file-format/index.md#journal)). Stores that never had one are unaffected.
 
 Opening a store beside a running writer (`open_read_only`, `refresh`, `close`) is described in
 [one writer, many readers](concurrency.md).
@@ -81,6 +119,8 @@ explicit option, then `WARM_MASTER_KEY_PATH` (legacy `HMS_MASTER_KEY_PATH`), the
 A new store creates the file (mode 0600 on Unix, parent directories included). The path must name a
 file; empty values and directories are rejected. An existing store never gets a fresh key: a missing
 key, or one that does not open the store, is an error. Reopen with the same path every time.
+With the default location, a copy of the store directory opens. `warm-server` and `warm-mcp` keep
+keys outside their data with `--master-key-dir`; see [key location](../security.md#key-location).
 
 ## Document search: filters, scores, model, analysis
 

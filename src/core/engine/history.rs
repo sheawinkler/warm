@@ -78,6 +78,7 @@ pub enum HistoryError {
     NotFrameBoundary { requested: JournalPosition },
     #[error("no journal frame is stamped at or before {time_ms} ms; query by position")]
     NoTimeAnchor { time_ms: Millis },
+    /// No longer returned: history starts from the checkpoint's documents.
     #[error("this generation begins with a document checkpoint; its history cannot be replayed")]
     CheckpointBase,
     #[error("the historical state exceeds the {limit}-byte limit")]
@@ -305,6 +306,9 @@ impl WarmCore {
             });
         }
         let mut state = State::new(options.max_state_bytes);
+        if let Some(base) = self.history_base()? {
+            state.start_from(&base, control)?;
+        }
         let mut offset = 0;
         while offset < target {
             check_control(control)?;
@@ -340,6 +344,21 @@ impl WarmCore {
             position: at.clone(),
             state: built,
         })
+    }
+
+    /// The live documents the journal holds, as its last frame leaves them. The caller holds
+    /// the write lease.
+    pub(super) fn journal_documents(&self) -> Result<BTreeMap<String, Arc<StoredDocument>>> {
+        let mut state = State::new(usize::MAX);
+        let mut offset = 0;
+        while offset < self.arena.stats().used_bytes {
+            let frame = self.history_frame(offset)?;
+            for mutation in &frame.mutations {
+                state.apply(mutation)?;
+            }
+            offset = frame.next;
+        }
+        Ok(state.documents)
     }
 
     /// Releases the views kept for reuse; views already returned are unaffected.
@@ -413,6 +432,15 @@ impl WarmCore {
         let mut bytes = 0;
         let mut offset = 0;
         let mut seen_start = start == 0;
+        if let Some(base) = self.history_base()? {
+            for info in base.document_infos() {
+                check_control(control)?;
+                let (info, _) = info?;
+                let entry = revision_bytes(&info.id, Some(&info.version));
+                grow(&mut bytes, max_state_bytes, entry, 0)?;
+                live.insert((RevisionKind::Document, info.id), (Some(info.version), 0));
+            }
+        }
         while offset < end {
             check_control(control)?;
             let frame = self.history_frame(offset)?;
@@ -563,9 +591,6 @@ impl WarmCore {
             let _transaction = self.mutation_gate.read();
             self.arena.checkpoint()
         };
-        if self.arena.data_dir().join(super::image::FILE).exists() {
-            return Err(HistoryError::CheckpointBase.into());
-        }
         let floor = {
             let floor = self.history_floor.read();
             anyhow::ensure!(
@@ -602,11 +627,28 @@ impl WarmCore {
         let compacted = pinned.generation.starts_with("gen-");
         let mut anchor: Option<(usize, Option<Millis>)> = (!compacted).then_some((0, None));
         let mut high_water: Option<Millis> = None;
+        if let Some(base) = self.history_base()? {
+            for info in base.document_infos() {
+                check_control(control)?;
+                let (info, _) = info?;
+                high_water = high_water.max(crate::core::memory_api::ingest_time(
+                    &info.version,
+                    &info.metadata,
+                ));
+            }
+            match high_water {
+                Some(stamp) if stamp > time_ms => {
+                    return Err(HistoryError::NoTimeAnchor { time_ms }.into());
+                }
+                Some(stamp) => anchor = Some((0, Some(stamp))),
+                None => {}
+            }
+        }
         let mut offset = 0;
         while offset < pinned.end {
             check_control(control)?;
             let frame = self.history_frame(offset)?;
-            let stamp = frame
+            let mut stamps = frame
                 .mutations
                 .iter()
                 .filter_map(|mutation| match mutation {
@@ -614,13 +656,17 @@ impl WarmCore {
                         crate::core::memory_api::ingest_time(&document.version, &document.metadata)
                     }
                     _ => None,
-                })
-                .max();
-            if let Some(stamp) = stamp {
+                });
+            let first = stamps.next();
+            if let Some(stamp) = first.map(|first| stamps.fold(first, Ord::max)) {
                 let effective = high_water.map_or(stamp, |h| h.max(stamp));
                 high_water = Some(effective);
                 if effective > time_ms {
-                    // Effective times never decrease: no later anchor can qualify.
+                    // Effective times never decrease: no later anchor can qualify. A compacted
+                    // frame holds separate writes, so its first may still be early enough.
+                    if anchor.is_none() && offset < pinned.floor && first <= Some(time_ms) {
+                        anchor = Some((offset, None));
+                    }
                     break;
                 }
                 anchor = Some((frame.next, Some(effective)));
@@ -657,7 +703,7 @@ impl WarmCore {
             if let Some(json) = payload.strip_prefix(mutation::TRANSACTION_MAGIC) {
                 serde_json::from_slice(json)
                     .with_context(|| format!("cannot decode journal frame at {offset}"))?
-            } else if let Some(body) = payload.strip_prefix(journal::BINARY_MAGIC) {
+            } else if let Some(body) = journal::binary_body(&payload) {
                 let mut decoder = journal::BinaryDecoder::new(body)
                     .with_context(|| format!("cannot decode journal frame at {offset}"))?;
                 let mut mutations = Vec::new();
@@ -860,6 +906,27 @@ impl State {
         Ok(())
     }
 
+    /// Installs the documents of the checkpoint the generation begins with. Their size is
+    /// bounded from below first, so a state far over the limit is refused before it is built.
+    fn start_from(
+        &mut self,
+        base: &documents::ServingImage,
+        control: Option<&HistoryControl>,
+    ) -> Result<()> {
+        let mut least = 0;
+        for info in base.document_infos() {
+            check_control(control)?;
+            let (info, text) = info?;
+            let size = 256 + info.id.len() + info.version.len() + 128 * info.chunk_count + text;
+            grow(&mut least, self.limit, size, 0)?;
+        }
+        for document in base.hydrate(None)?.shared_values() {
+            check_control(control)?;
+            self.put_document(document)?;
+        }
+        Ok(())
+    }
+
     fn put_document(&mut self, document: Arc<StoredDocument>) -> Result<()> {
         let size = document_bytes(&document);
         let old = self.sizes.insert(document.id.clone(), size).unwrap_or(0);
@@ -906,7 +973,7 @@ impl State {
                 self.grow(derived_bytes(id, children), old)?;
                 self.derived.insert(id.clone(), children.clone());
             }
-            // Meaning memory, relations and the audit queue are not part of a view.
+            // Meaning memory, relations, the audit queue and the bookmark are not part of a view.
             _ => {}
         }
         Ok(())

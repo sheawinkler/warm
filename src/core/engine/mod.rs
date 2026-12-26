@@ -18,6 +18,7 @@ pub use sparse_docs::{RankingMode, SparseSearch};
 mod document_api;
 mod document_batch;
 mod write_batch;
+pub use crate::core::format::MAX_BOOKMARK_BYTES;
 pub use write_batch::{BatchOp, BatchResult, MAX_BATCH_BYTES};
 #[cfg(feature = "local-embed")]
 mod embed_api;
@@ -118,6 +119,7 @@ pub struct WarmCore {
     compaction: crate::core::sync::Mutex<()>,
     /// Generation and offset where retained history starts (see `history`).
     history_floor: RwLock<(String, usize)>,
+    journal_image: journal_image::JournalImage,
     /// Views built in this generation, shared by later views at the same position.
     history_cache: crate::core::sync::Mutex<history::ViewCache>,
     /// The index metadata (`indices.json`) last written by this process: identical metadata
@@ -139,6 +141,7 @@ pub struct WarmCore {
     graph: RelationStore,
     documents: RwLock<super::documents::DocumentStore>,
     image: image::ImageState,
+    bookmark: RwLock<Option<Arc<[u8]>>>,
     /// Snapshot answering unfiltered vector queries (`search_vectors`); built by maintenance.
     vector_index: super::documents::VectorIndexSlot,
     dense: dense_vectors::DenseVectors,
@@ -166,6 +169,9 @@ pub struct WarmCore {
     signing: Option<super::security::SigningManager>,
     #[cfg(feature = "security")]
     encryption: Option<std::sync::Arc<super::security::EncryptionManager>>,
+    /// The master key file of a store encrypted under one, for [`Self::master_key_within`].
+    #[cfg(feature = "security")]
+    master_key_path: Option<std::path::PathBuf>,
     #[cfg(feature = "provenance")]
     agents: parking_lot::RwLock<super::provenance::access::AgentRegistry>,
     #[cfg(feature = "provenance")]
@@ -212,7 +218,13 @@ impl Drop for WarmCore {
         if self.read_only {
             return;
         }
-        if let Err(error) = self.checkpoint_if_due() {
+        let closed = if self.keeps_journal() && !self.has_checkpoint_file() {
+            self.write_journal_image_if_due(true)
+                .and_then(|()| self.release_journal_image())
+        } else {
+            self.fold_if_due()
+        };
+        if let Err(error) = closed {
             tracing::warn!(%error, "document checkpoint not written at close");
         } else {
             self.release_text_cache();
@@ -227,6 +239,7 @@ mod construct;
 mod core_api;
 mod graph_api;
 mod indices;
+mod journal_image;
 mod meaning_api;
 mod provenance_api;
 mod reader;

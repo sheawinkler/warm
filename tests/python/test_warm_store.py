@@ -312,6 +312,22 @@ def test_write_batch_is_visible_whole_to_a_reader_and_denied_to_it(tmp_path):
     assert reader.get_document("seed") is None
 
 
+def test_a_bookmark_commits_with_its_batch_and_survives_reopening(tmp_path):
+    path = str(tmp_path / "store")
+    store = hm.Warm(1024, path)
+    assert store.bookmark() is None
+    put = lambda i: {"op": "memorize", "document": {"id": i, "text": "a save"}}
+    store.write_batch([put("a")], bookmark=b"\x00\xff")
+    store.write_batch([put("b")])
+    assert store.bookmark() == b"\x00\xff"
+    with pytest.raises(ValueError, match="1024"):
+        store.write_batch([put("c")], bookmark=bytes(1025))
+    assert store.get_document("c") is None
+    assert store.write_batch([], bookmark=bytes(1024)) == []
+    del store
+    assert hm.Warm.open_read_only(1024, path).bookmark() == bytes(1024)
+
+
 def _filter_ids(store, filter):
     return sorted(hit["documentId"] for hit in store.search_documents("memo", {"filter": filter, "k": 10}))
 
@@ -361,3 +377,42 @@ def test_conversation_turns_are_stored_once_and_recalled_by_role(tmp_path):
     assert hits[0]["turn"]["previousId"] == user
     with pytest.raises(ValueError, match="turn 0:"):
         store.remember_conversation({"sessionId": "s", "turns": [{"role": "user", "text": "Other"}]})
+
+
+def test_master_key_location_is_reported_and_never_replaced(tmp_path):
+    assert hm.Warm(256, str(tmp_path / "beside")).security_status()["keyBesideData"] is True
+    store, key = tmp_path / "store", tmp_path / "keys" / "store.key"
+    warm = hm.Warm(256, str(store), master_key_path=str(key), scrub_every_compaction=True)
+    assert warm.security_status()["keyBesideData"] is False
+    assert not (store / "master.key").exists()
+    warm.close()
+    key.rename(key.with_suffix(".moved"))
+    with pytest.raises(Exception, match="master key is missing"):
+        hm.Warm(256, str(store), master_key_path=str(key))
+    assert not key.exists() and not (store / "master.key").exists()
+
+
+def test_lifecycle_and_diagnostics(tmp_path):
+    warm = hm.Warm(1024, str(tmp_path / "store"), meaning_enabled=True)
+    warm.memorize_documents([{"id": f"d{n}", "text": f"harbor note {n}"} for n in range(5)])
+    warm.memorize_triplet("t", "boat", "in", "harbor")
+    assert [d["id"] for d in warm.list_documents(limit=2)] == ["d0", "d1"]
+    assert [d["id"] for d in warm.list_documents("d1\0", 10)] == ["d2", "d3", "d4"]
+    assert warm.delete("t") is True
+    assert warm.delete("t") is False
+
+    status = warm.index_status()
+    assert warm.maintain_indices() == status
+    assert warm.explain_query("harbor", 3)
+    warm.flush()
+    before = warm.storage_health()
+    warm.delete_document("d0")
+    warm.compact()
+    warm.train_document_index()
+    after = warm.storage_health()
+    assert before.keys() == after.keys()
+    assert len(warm.list_documents()) == 4
+    assert warm.search_documents("harbor")
+    warm.close()
+    with pytest.raises(Exception, match="closed"):
+        warm.compact()

@@ -124,6 +124,7 @@ pub(super) fn capture_screened(
         dfs: None,
         text: store.text_segment(),
         lexical_scores: Some(scores),
+        lexical_floor: None,
         screened: Some(Box::new(ScreenedLexical { pending })),
     })
 }
@@ -227,6 +228,7 @@ pub(super) fn capture_postings(store: &DocumentStore, prepared: PreparedSearch) 
         dfs: None,
         text: store.text_segment(),
         lexical_scores: None,
+        lexical_floor: None,
         screened: None,
     }
 }
@@ -241,9 +243,20 @@ pub(super) fn capture_ranked_lexical(
 ) -> CapturedQuery {
     let mut chunks = Vec::new();
     let mut scores = Vec::new();
+    let (mut count, mut words) = (store.chunk_count, store.word_count);
     if prepared.lexical_weight > 0.0 {
-        let ranked =
-            LEXICAL_SCRATCH.with(|scratch| scratch.borrow_mut().rank(store, &prepared, false));
+        let ranked = if let Some(ids) = &prepared.excluded {
+            let mut excluded = ExcludedSlots::new(store.slot_count);
+            excluded.add_live(store, ids, 0);
+            let source = Excluding {
+                inner: store,
+                excluded,
+            };
+            (count, words) = (source.chunk_count(), source.word_count());
+            LEXICAL_SCRATCH.with(|scratch| scratch.borrow_mut().rank(&source, &prepared, false))
+        } else {
+            LEXICAL_SCRATCH.with(|scratch| scratch.borrow_mut().rank(store, &prepared, false))
+        };
         chunks.reserve_exact(ranked.len());
         scores.reserve_exact(ranked.len());
         for (score, slot) in ranked {
@@ -261,8 +274,8 @@ pub(super) fn capture_ranked_lexical(
         prepared,
         chunks,
         postings: Default::default(),
-        count: store.chunk_count,
-        words: store.word_count,
+        count,
+        words,
         use_postings: true,
         dense: None,
         scan: None,
@@ -271,8 +284,31 @@ pub(super) fn capture_ranked_lexical(
         dfs: None,
         text: store.text_segment(),
         lexical_scores: Some(scores),
+        lexical_floor: None,
         screened: None,
     }
+}
+
+/// Drops from a whole lexical list, best first, the chunks that cannot be among the `k` hits of a
+/// search with no semantic list, and returns the list's last score. Reading a checkpoint hit
+/// decodes its document record and copies its text, so only chunks that can be returned are read.
+/// Chunks that tie with the `k`-th on their final score stay: the tie order picks among them.
+fn keep_returned(prepared: &PreparedSearch, ranked: &mut Vec<(f64, u32)>) -> Option<f64> {
+    debug_assert!(
+        prepared.embedding.is_none(),
+        "a semantic list needs every chunk"
+    );
+    let (&(high, _), &(low, _)) = (ranked.first()?, ranked.last()?);
+    if !prepared.rrf && ranked.len() > prepared.k {
+        let share = |score| blend_share(score, high, low, prepared.lexical_weight);
+        let least = share(ranked[prepared.k - 1].0);
+        let ties = ranked[prepared.k..]
+            .iter()
+            .take_while(|&&(score, _)| share(score) == least)
+            .count();
+        ranked.truncate(prepared.k + ties);
+    }
+    Some(low)
 }
 
 /// [`capture_ranked_lexical`] over a serving image, for queries [`overlay_serves`] accepts.
@@ -282,9 +318,11 @@ pub(super) fn capture_image(
 ) -> anyhow::Result<CapturedQuery> {
     let mut chunks = Vec::new();
     let mut scores = Vec::new();
+    let mut lexical_floor = None;
     if prepared.lexical_weight > 0.0 {
-        let ranked =
+        let mut ranked =
             LEXICAL_SCRATCH.with(|scratch| scratch.borrow_mut().rank(image, &prepared, true));
+        lexical_floor = keep_returned(&prepared, &mut ranked);
         chunks.reserve_exact(ranked.len());
         scores.reserve_exact(ranked.len());
         let mut metadata = MetadataCache::default();
@@ -313,6 +351,7 @@ pub(super) fn capture_image(
         dfs: None,
         text: None,
         lexical_scores: Some(scores),
+        lexical_floor,
         screened: None,
     })
 }
@@ -326,7 +365,10 @@ pub(in super::super) fn overlay_serves(prepared: &PreparedSearch, store: &Docume
         prepared.lexical_only
             && prepared.embedding.is_none()
             && (base.image.slot_total() + store.slot_count <= DENSE_SLOT_LIMIT
-                || (base.intact() && store.documents.is_empty() && base.image.has_impacts()))
+                || (prepared.excluded.is_none()
+                    && base.intact()
+                    && store.documents.is_empty()
+                    && base.image.has_impacts()))
     })
 }
 
@@ -336,16 +378,35 @@ pub(super) fn capture_overlaid(
     prepared: PreparedSearch,
 ) -> anyhow::Result<CapturedQuery> {
     let base = store.base.as_ref().expect("checked by overlay_serves");
-    if base.intact() && store.documents.is_empty() {
+    if prepared.excluded.is_none() && base.intact() && store.documents.is_empty() {
         return capture_image(&base.image, prepared);
     }
     let source = Overlaid { base, store };
     let split = source.split();
     let mut chunks = Vec::new();
     let mut scores = Vec::new();
+    let mut lexical_floor = None;
+    let (mut count, mut words) = (source.chunk_count(), source.word_count());
     if prepared.lexical_weight > 0.0 {
-        let ranked =
-            LEXICAL_SCRATCH.with(|scratch| scratch.borrow_mut().rank(&source, &prepared, false));
+        let mut ranked = if let Some(ids) = &prepared.excluded {
+            let mut excluded = ExcludedSlots::new(source.slot_count());
+            for ordinal in ids.iter().filter_map(|id| base.live(id)) {
+                for &slot in base.slots_of(ordinal) {
+                    let slot = slot as usize;
+                    excluded.add(slot, base.image.slot_word_count(slot) as usize);
+                }
+            }
+            excluded.add_live(store, ids, split);
+            let source = Excluding {
+                inner: &source,
+                excluded,
+            };
+            (count, words) = (source.chunk_count(), source.word_count());
+            LEXICAL_SCRATCH.with(|scratch| scratch.borrow_mut().rank(&source, &prepared, false))
+        } else {
+            LEXICAL_SCRATCH.with(|scratch| scratch.borrow_mut().rank(&source, &prepared, false))
+        };
+        lexical_floor = keep_returned(&prepared, &mut ranked);
         chunks.reserve_exact(ranked.len());
         scores.reserve_exact(ranked.len());
         let mut metadata = MetadataCache::default();
@@ -371,8 +432,8 @@ pub(super) fn capture_overlaid(
         prepared,
         chunks,
         postings: Default::default(),
-        count: source.chunk_count(),
-        words: source.word_count(),
+        count,
+        words,
         use_postings: true,
         dense: None,
         scan: None,
@@ -381,6 +442,7 @@ pub(super) fn capture_overlaid(
         dfs: None,
         text: store.text_segment(),
         lexical_scores: Some(scores),
+        lexical_floor,
         screened: None,
     })
 }
@@ -413,17 +475,7 @@ pub(super) fn ranked_hits<S: LexicalSource>(
     hot: bool,
 ) -> LexicalResults {
     let ranked = LEXICAL_SCRATCH.with(|scratch| scratch.borrow_mut().rank(source, prepared, hot));
-    let hits = ranked
-        .into_iter()
-        .map(|(score, slot)| {
-            let (document, chunk_index) = source.slot_order(slot as usize);
-            LexicalHit {
-                document_id: document.to_owned(),
-                chunk_index,
-                score,
-            }
-        })
-        .collect();
+    let hits = source.hits(&ranked);
     LexicalResults { hits, count: None }
 }
 
@@ -662,6 +714,7 @@ pub(super) fn capture_planned_query(
         dfs: Some(dfs),
         text: store.text_segment(),
         lexical_scores: None,
+        lexical_floor: None,
         screened: None,
     }
 }

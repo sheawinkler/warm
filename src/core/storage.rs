@@ -191,6 +191,17 @@ pub(crate) struct PersistentArena {
     view: Option<read_only::ReadView>,
 }
 
+/// What a compaction does with the generation it replaces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Replaced {
+    /// Unlinked.
+    Removed,
+    /// Zeroed and synced, with every unreferenced leftover, then unlinked.
+    Overwritten,
+    /// Left where it is, for the next compaction to overwrite or remove.
+    Kept,
+}
+
 pub(crate) struct PreparedCompaction {
     arena: PersistentArena,
 }
@@ -730,12 +741,12 @@ impl PersistentArena {
         let crc = hasher.finalize();
 
         let compressed = lz4_flex::compress(data);
-        let (write_data, comp_len) = if compressed.len() < raw_len {
-            let clen = compressed.len();
-            (compressed, clen)
+        let write_data = if compressed.len() < raw_len {
+            &compressed
         } else {
-            (data.to_vec(), raw_len)
+            data
         };
+        let comp_len = write_data.len();
 
         let total_frame_len = HEADER_SIZE + comp_len;
 
@@ -773,7 +784,7 @@ impl PersistentArena {
         frame[4..8].copy_from_slice(&(raw_len as u32).to_le_bytes());
         frame[8..12].copy_from_slice(&(comp_len as u32).to_le_bytes());
         frame[12..HEADER_SIZE].copy_from_slice(&version.to_le_bytes());
-        frame[HEADER_SIZE..].copy_from_slice(&write_data);
+        frame[HEADER_SIZE..].copy_from_slice(write_data);
         let frame_end = offset + total_frame_len;
         // The end marker rides in the frame's flush range: it records the committed end.
         let sentinel_len = if frame_end + HEADER_SIZE <= active.map.len() {
@@ -897,6 +908,11 @@ impl PersistentArena {
         resized?;
         self.active_capacity.store(capacity, Ordering::Release);
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rotate_at_next_write(&self) {
+        self.rotation_pending.store(true, Ordering::Release);
     }
 
     /// Rotate to a new segment. Caller must hold the write lock on active_segment
@@ -1156,7 +1172,7 @@ impl PersistentArena {
     pub(crate) fn replace_with_compacted(
         &self,
         prepared: PreparedCompaction,
-        scrub: bool,
+        retired: Replaced,
     ) -> Result<()> {
         let staged = prepared.arena;
         ensure!(
@@ -1231,6 +1247,10 @@ impl PersistentArena {
         #[cfg(test)]
         compaction_crash_point("mapped");
         publication?;
+        if retired == Replaced::Kept {
+            return Ok(());
+        }
+        let scrub = retired == Replaced::Overwritten;
         if old_path != self.base_path {
             let removed = if scrub {
                 super::durable_file::scrub_remove_dir(&old_path)
@@ -1567,7 +1587,9 @@ mod tests {
             );
             let flush = arena.flush().unwrap_err();
             assert!(flush.is::<crate::core::error::IndeterminateMutationError>());
-            let compact = arena.replace_with_compacted(prepared, false).unwrap_err();
+            let compact = arena
+                .replace_with_compacted(prepared, Replaced::Removed)
+                .unwrap_err();
             assert!(compact.is::<crate::core::error::IndeterminateMutationError>());
             assert_eq!(arena.checkpoint(), checkpoint);
         }
@@ -1667,7 +1689,7 @@ mod tests {
         arena.write_slice(b"old generation")?;
         let staged = PersistentArena::new(arena.new_generation_dir()?)?;
         staged.write_slice(b"new generation")?;
-        arena.replace_with_compacted(staged.prepare_compacted()?, false)?;
+        arena.replace_with_compacted(staged.prepare_compacted()?, Replaced::Removed)?;
         Ok(())
     }
 
@@ -1689,7 +1711,7 @@ mod tests {
         let mut prepared = staged.prepare_compacted()?;
         arena.replay_compaction_tail(&mut prepared, &mut cursor, end)?;
         assert_eq!(cursor, end);
-        arena.replace_with_compacted(prepared, false)?;
+        arena.replace_with_compacted(prepared, Replaced::Removed)?;
         drop(arena);
         let restored = PersistentArena::new(root.path().join("live"))?;
         let mut offset = 0;
@@ -1815,7 +1837,7 @@ mod tests {
                 }
                 assert!(staged
                     .prepare_compacted()
-                    .and_then(|prepared| arena.replace_with_compacted(prepared, false))
+                    .and_then(|prepared| arena.replace_with_compacted(prepared, Replaced::Removed))
                     .is_err());
                 assert_eq!(arena.read_frame(0)?.0, b"acknowledged generation");
                 drop(arena);

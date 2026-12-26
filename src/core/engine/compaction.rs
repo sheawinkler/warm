@@ -12,17 +12,19 @@ use super::background_compaction::{CompactionStage, JobState, Stop};
 use super::{mutation::Mutation, WarmCore};
 
 use crate::core::documents::StoredDocument;
-use crate::core::storage::StagedArena;
+use crate::core::storage::{Replaced, StagedArena};
 
 /// Removes an abandoned staging generation; disarmed once publication begins.
-struct StagingDir {
+struct StagingDir<'a> {
+    core: &'a WarmCore,
     path: std::path::PathBuf,
     armed: std::cell::Cell<bool>,
 }
 
-impl StagingDir {
-    fn new(path: std::path::PathBuf) -> Self {
+impl<'a> StagingDir<'a> {
+    fn new(core: &'a WarmCore, path: std::path::PathBuf) -> Self {
         Self {
+            core,
             path,
             armed: std::cell::Cell::new(true),
         }
@@ -35,17 +37,22 @@ impl StagingDir {
     }
 }
 
-impl Drop for StagingDir {
+impl Drop for StagingDir<'_> {
     fn drop(&mut self) {
         if self.armed.get() {
             // An abandoned generation is never published, and a leftover is scrubbed or ignored
             // by the next compaction, so a failed removal only costs disk space.
-            let _ = std::fs::remove_dir_all(&self.path);
+            self.core.discard_dir(&self.path);
         }
     }
 }
 
-struct Snapshot {
+/// Limits of the documents one compaction frame holds: enough that they share most terms, few
+/// enough that building one holds the store's read lock for about a millisecond.
+const FRAME_GROUP_DOCUMENTS: usize = 1024;
+const FRAME_GROUP_BYTES: usize = 256 * 1024;
+
+struct Snapshot<'a> {
     checkpoint: (String, usize),
     mutations: Vec<Mutation>,
     documents: Vec<Arc<StoredDocument>>,
@@ -54,33 +61,38 @@ struct Snapshot {
     text: Option<Arc<crate::core::documents::TextSegment>>,
     /// The document store as the new generation's checkpoint (sealed for an encrypted store),
     /// in place of `documents` frames, when the store takes one (`image::encode_checkpoint`).
-    document_checkpoint: Option<DocumentCheckpoint>,
+    document_checkpoint: Option<DocumentCheckpoint<'a>>,
+    /// The bookmark dropped by a purge that left no document.
+    dropped_bookmark: Option<Arc<[u8]>>,
     /// The reorder outcome and estimate to report once the generation is published.
     reorder: Option<(ReorderOutcome, usize)>,
 }
 
 /// The document checkpoint of a compaction: encoded in memory for the caller to write, or
 /// already streamed to the staging generation (durable there).
-enum DocumentCheckpoint {
+enum DocumentCheckpoint<'a> {
     Bytes(Vec<u8>),
     /// Written (durably) to `scratch`, a directory beside the staging generation, since the
     /// staging directory must stay empty until its arena exists; moved in by the compaction.
     Streamed {
         len: u64,
-        scratch: ScratchDir,
+        scratch: ScratchDir<'a>,
     },
 }
 
 /// A directory removed with it, whatever became of what it held.
-struct ScratchDir(std::path::PathBuf);
+struct ScratchDir<'a> {
+    core: &'a WarmCore,
+    path: std::path::PathBuf,
+}
 
-impl Drop for ScratchDir {
+impl Drop for ScratchDir<'_> {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        self.core.discard_dir(&self.path);
     }
 }
 
-impl DocumentCheckpoint {
+impl DocumentCheckpoint<'_> {
     fn len(&self) -> usize {
         match self {
             Self::Bytes(bytes) => bytes.len(),
@@ -181,6 +193,8 @@ enum DocumentMutation<'a> {
 
 impl WarmCore {
     /// Compacts. Purges waiting for a scrub (`defer_purge`) make this a scrubbing compaction.
+    /// Without one, and without `scrub_every_compaction`, the old generation is unlinked
+    /// without being overwritten: this does not erase.
     ///
     /// Writers wait for the snapshot (including any reorder and streamed checkpoint) and the
     /// publication; searches keep running. With `document_checkpoint.reorder` (the default), a
@@ -308,8 +322,9 @@ impl WarmCore {
     ///
     /// Afterwards nothing derived depends on the purged documents or on the order documents
     /// arrived in (see `canonicalize_derived_state`), so every query, status field
-    /// other than the opaque counters, and file other than the generation's name match a store
-    /// that never held them and was purged at the same point.
+    /// other than the opaque counters, and current engine file other than the generation's
+    /// name match a store that never held them and was purged at the same point. Blocks freed
+    /// before this call, and copies of the directory, are not overwritten.
     ///
     /// Clears the `purge.pending` ticket of every purge whose deletes had committed when the
     /// compaction began, and no other.
@@ -410,9 +425,51 @@ impl WarmCore {
     fn canonicalize_documents(&self) -> Result<()> {
         self.hydrate_documents()?;
         let _transaction = self.mutation_gate.maintenance();
-        self.documents
-            .write()
-            .rebuild_canonical(&self.storage_path.join("documents.text"))
+        self.documents.write().rebuild_canonical(
+            &self.storage_path.join("documents.text"),
+            self.config.scrub_every_compaction,
+        )
+    }
+
+    /// Whether files a compaction retires are zeroed and synced before they are unlinked: a
+    /// scrubbing compaction, any compaction while a purge waits, and every compaction with
+    /// `scrub_every_compaction`.
+    fn overwrites_retired(&self, scrub: bool) -> bool {
+        scrub || self.config.scrub_every_compaction || self.purge.status().pending > 0
+    }
+
+    /// Removes a directory a compaction no longer needs. Whether to overwrite it is asked now,
+    /// not when it was made: it can hold a record whose purge began meanwhile. A failed
+    /// removal leaves a `gen-` directory, which the next compaction removes.
+    fn discard_dir(&self, path: &std::path::Path) {
+        if !self.overwrites_retired(false) {
+            let _ = std::fs::remove_dir_all(path);
+        } else if let Err(error) = crate::core::durable_file::scrub_remove_dir(path) {
+            if path.exists() {
+                tracing::warn!(%error, "abandoned compaction files not overwritten");
+            }
+        }
+    }
+
+    /// What becomes of the generation a compaction replaces. Asked under the writers' lease: a
+    /// delete whose purge still waits marked it before it could commit.
+    ///
+    /// The checkpoint this store is served from is mapped, so it is never overwritten. A
+    /// compaction that overwrites leaves it first (`compaction_snapshot`); it is still served
+    /// here only if a purge began since, and that purge's own scrubbing compaction then
+    /// overwrites the generation kept for it.
+    fn replaced_generation(&self, scrub: bool) -> Result<Replaced> {
+        if !self.overwrites_retired(scrub) {
+            return Ok(Replaced::Removed);
+        }
+        if !self.documents.read().has_base() {
+            return Ok(Replaced::Overwritten);
+        }
+        ensure!(
+            !scrub,
+            "a scrubbing compaction is served from the checkpoint it replaces"
+        );
+        Ok(Replaced::Kept)
     }
 
     /// Compacts the documents, then writes the experience checkpoint in the same step.
@@ -443,9 +500,10 @@ impl WarmCore {
         };
         job.set_stage(CompactionStage::Snapshot);
         job.check_cancel()?;
-        if !scrub {
-            // A scrubbing compaction overwrites leftovers before unlinking them
-            // (`scrub_unreferenced`); any other compaction just removes them.
+        self.load_omitted_vectors()?;
+        if !self.overwrites_retired(scrub) {
+            // A compaction that overwrites what it retires does so for leftovers too
+            // (`scrub_unreferenced`); any other one just removes them.
             match self.arena.remove_unreferenced_generations() {
                 Ok(bytes) => job
                     .stale_bytes
@@ -460,7 +518,7 @@ impl WarmCore {
         if canonical_first {
             self.canonicalize_documents()?;
         }
-        let staging = StagingDir::new(self.arena.new_generation_dir()?);
+        let staging = StagingDir::new(self, self.arena.new_generation_dir()?);
         let staged_name = staging
             .path()
             .file_name()
@@ -500,13 +558,15 @@ impl WarmCore {
                 // `prepare_compacted` syncs this directory, making the move durable before the
                 // generation can publish.
                 std::fs::rename(
-                    scratch.0.join(super::image::FILE),
+                    scratch.path.join(super::image::FILE),
                     staging.path().join(super::image::FILE),
                 )?;
                 job.bytes_written.store(checkpoint_len as u64, Relaxed);
             }
             None => {}
         }
+        let only_a_bookmark =
+            wrote_checkpoint && matches!(snapshot.mutations.as_slice(), [Mutation::Bookmark(_)]);
         let mut payload = Vec::new();
         for mutation in snapshot.mutations {
             let payload = self.transaction_payload(&[mutation])?;
@@ -517,46 +577,70 @@ impl WarmCore {
                 job,
             )?;
         }
-        for document in &snapshot.documents {
+        let mut documents = snapshot.documents.as_slice();
+        while !documents.is_empty() {
+            let mut count = self.frame_group(documents)?;
             // A document deleted since the snapshot has had its text zeroed; the delete is in
             // the tail, which the replay below applies, so it is simply not carried over.
-            {
+            let kept = loop {
                 let store = self.documents.read();
-                if store.is_deleted(document) {
-                    job.frames_written.fetch_add(1, Relaxed);
+                let kept: Vec<&StoredDocument> = documents[..count]
+                    .iter()
+                    .map(AsRef::as_ref)
+                    .filter(|document| !store.is_deleted(document))
+                    .collect();
+                match kept.as_slice() {
+                    [] => {}
+                    [document]
+                        if self.journal == super::journal::JournalFormat::Json
+                            || !super::journal::carried_by_binary(document) =>
+                    {
+                        // The JSON form carries any document; a binary store reads both.
+                        payload.clear();
+                        payload.extend_from_slice(super::mutation::TRANSACTION_MAGIC);
+                        serde_json::to_writer(
+                            &mut payload,
+                            &[DocumentMutation::Document(
+                                crate::core::documents::DocumentWithText {
+                                    document,
+                                    segment: snapshot.text.as_deref(),
+                                },
+                            )],
+                        )?;
+                    }
+                    several => {
+                        payload = super::journal::binary_documents_payload(
+                            several,
+                            snapshot.text.as_deref(),
+                        )?;
+                    }
+                }
+                if kept.len() > 1 && payload.len() > super::replay::OPEN_FRAME_BYTES {
+                    count /= 2;
                     continue;
                 }
-                let binary = match self.journal {
-                    super::journal::JournalFormat::Binary => {
-                        super::journal::binary_document_payload(document, snapshot.text.as_deref())?
-                    }
-                    super::journal::JournalFormat::Json => None,
-                };
-                if let Some(binary) = binary {
-                    payload = binary;
-                } else {
-                    // The JSON form carries any document; a binary store reads both.
-                    payload.clear();
-                    payload.extend_from_slice(super::mutation::TRANSACTION_MAGIC);
-                    serde_json::to_writer(
-                        &mut payload,
-                        &[DocumentMutation::Document(
-                            crate::core::documents::DocumentWithText {
-                                document,
-                                segment: snapshot.text.as_deref(),
-                            },
-                        )],
-                    )?;
-                }
+                break kept.len();
+            };
+            // Progress counts each document, and staging a frame counts one.
+            let staged = usize::from(kept > 0);
+            job.frames_written
+                .fetch_add((count - staged) as u64, Relaxed);
+            if kept > 0 {
+                self.stage_frame(
+                    &mut arena,
+                    &self.maybe_encrypt(&payload)?,
+                    checkpoint_len,
+                    job,
+                )?;
             }
-            self.stage_frame(
-                &mut arena,
-                &self.maybe_encrypt(&payload)?,
-                checkpoint_len,
-                job,
-            )?;
+            documents = &documents[count..];
         }
         let mut prepared = arena.prepare()?;
+        let carried = if only_a_bookmark {
+            prepared.stats().used_bytes
+        } else {
+            0
+        };
         job.set_stage(CompactionStage::CatchingUp);
         let mut tail_check = |capacity: usize, _raw: usize| -> Result<()> {
             job.check_disk(capacity, checkpoint_len)?;
@@ -617,15 +701,19 @@ impl WarmCore {
             Ok(bytes) => job.disk_before.store(bytes, Relaxed),
             Err(error) => tracing::warn!(%error, "live generation size unavailable"),
         }
+        let retired = self.replaced_generation(scrub)?;
         staging.disarm();
         // Built views must not keep the state a purge removes resident.
         self.history_cache.lock().clear();
-        let replaced = self.arena.replace_with_compacted(prepared, scrub);
-        if self.arena.checkpoint().0 == staged_name {
-            job.published
-                .store(true, std::sync::atomic::Ordering::Release);
+        let replaced = self.arena.replace_with_compacted(prepared, retired);
+        if self.arena.checkpoint().0 != staged_name {
+            replaced?;
+            anyhow::bail!("the compacted generation was not published");
         }
-        replaced?;
+        // Published: a generation that could not be overwritten is reported once the engine's
+        // own state has followed.
+        job.published
+            .store(true, std::sync::atomic::Ordering::Release);
         // Recorded only now, under the compaction lock: a compaction that stops, fails or is
         // cancelled before publishing leaves the last report standing, and a reorder counts
         // only when the generation holds the checkpoint it was written into.
@@ -648,6 +736,14 @@ impl WarmCore {
             }
         }
         *self.history_floor.write() = self.initial_history_floor();
+        self.journal_image.reset();
+        self.image.note_carried(carried);
+        if let Some(dropped) = &snapshot.dropped_bookmark {
+            // A newer one is in the tail and stays.
+            self.bookmark
+                .write()
+                .take_if(|live| Arc::ptr_eq(live, dropped));
+        }
         if let Some(intent) = audit_intent {
             self.audit_pending.write().push_back(intent);
         }
@@ -660,6 +756,7 @@ impl WarmCore {
         // then finds identical metadata and writes nothing.
         let checkpoint = self.arena.checkpoint();
         _transaction.release();
+        crate::core::error::after_commit("overwriting the replaced generation", replaced)?;
         job.set_stage(CompactionStage::Persisting);
         #[cfg(test)]
         crate::core::storage::compaction_crash_point("released");
@@ -691,6 +788,31 @@ impl WarmCore {
 
     /// Writes one staged frame within the job's disk budget, observing cancellation and the
     /// CPU budget between frames (no lock is held here).
+    /// How many of the first `documents` to put in one frame, by the size of what they hold.
+    fn frame_group(&self, documents: &[Arc<StoredDocument>]) -> Result<usize> {
+        let (mut bytes, mut count) = (0, 0);
+        for document in documents.iter().take(FRAME_GROUP_DOCUMENTS) {
+            bytes += document.id.len()
+                + document.version.len()
+                + document.source_uri.as_ref().map_or(0, |uri| uri.len())
+                + serde_json::to_vec(&document.metadata)?.len();
+            for chunk in &document.chunks {
+                // The span stands for the text, or for the terms of a chunk stored without it.
+                bytes += (chunk.end_byte - chunk.start_byte) as usize
+                    + size_of_val(chunk.vector.indices())
+                    + chunk.embedding.as_ref().map_or(0, |e| 4 * e.len());
+            }
+            if bytes > FRAME_GROUP_BYTES
+                || self.journal != super::journal::JournalFormat::Binary
+                || !super::journal::carried_by_binary(document)
+            {
+                break;
+            }
+            count += 1;
+        }
+        Ok(count.max(1))
+    }
+
     fn stage_frame(
         &self,
         arena: &mut StagedArena,
@@ -721,15 +843,22 @@ impl WarmCore {
         staging: &std::path::Path,
         scrub: bool,
         job: &JobState,
-    ) -> Result<Snapshot> {
+    ) -> Result<Snapshot<'_>> {
         // A store served from its checkpoint is rebuilt before any lock is held (the snapshot
         // below reads the store under the shards guard) unless its checkpoint can be streamed:
         // then the merge reads the checkpoint where it lies. The decision is checked again
-        // under the lease, since a writer may have made the checkpoint unmergeable meanwhile.
+        // under the lease, since a writer may have made the checkpoint unmergeable meanwhile, or
+        // begun a purge: a checkpoint that is to be overwritten must not stay mapped.
         let streams = !scrub && self.streams_checkpoints();
         let mut attempts = 0;
         let (_transaction, shards) = loop {
-            let streamable = |this: &Self| streams && this.documents.read().can_merge_checkpoint();
+            let streamable = |this: &Self| {
+                streams && {
+                    let documents = this.documents.read();
+                    documents.can_merge_checkpoint()
+                        && !(documents.has_base() && this.overwrites_retired(false))
+                }
+            };
             if !streamable(self) {
                 self.hydrate_documents()?;
             }
@@ -818,9 +947,12 @@ impl WarmCore {
             let checkpoint = if shard_vectors == 0 && streams && store.can_merge_checkpoint() {
                 let mut scratch_path = staging.as_os_str().to_owned();
                 scratch_path.push(".fold");
-                let scratch = ScratchDir(scratch_path.into());
-                std::fs::create_dir_all(&scratch.0)?;
-                match self.stream_checkpoint(&store, &scratch.0, staged_name, order.as_ref())? {
+                let scratch = ScratchDir {
+                    core: self,
+                    path: scratch_path.into(),
+                };
+                std::fs::create_dir_all(&scratch.path)?;
+                match self.stream_checkpoint(&store, &scratch.path, staged_name, order.as_ref())? {
                     Some(len) => Some(DocumentCheckpoint::Streamed { len, scratch }),
                     None => {
                         ensure!(
@@ -896,6 +1028,14 @@ impl WarmCore {
                 .cloned()
                 .map(Mutation::AuditPending),
         );
+        let mut dropped_bookmark = None;
+        if let Some(bookmark) = self.bookmark.read().clone() {
+            if scrub && crate::core::documents::count(&self.documents.read()) == 0 {
+                dropped_bookmark = Some(bookmark);
+            } else {
+                mutations.push(Mutation::Bookmark(bookmark));
+            }
+        }
         // Every other record is cloned in its group above; its estimate is its encoded length.
         let vector_records = mutations
             .iter()
@@ -910,6 +1050,7 @@ impl WarmCore {
             documents,
             text,
             document_checkpoint,
+            dropped_bookmark,
             reorder,
         })
     }
@@ -1548,6 +1689,230 @@ pub(super) mod tests {
                 expected
             );
         }
+        Ok(())
+    }
+
+    fn add(core: &WarmCore, id: &str, text: &str) -> Result<()> {
+        core.memorize_document_with(
+            lexical(id, "1", text),
+            &crate::core::documents::IngestOptions {
+                encode: crate::core::documents::EncodeMode::Lexical,
+                ..Default::default()
+            },
+        )?;
+        Ok(())
+    }
+
+    /// An unencrypted store served from the checkpoint of its live generation.
+    fn served(dir: &std::path::Path, scrub_every: bool) -> Result<WarmCore> {
+        let open = || {
+            let mut config = WarmConfig::unencrypted();
+            config.scrub_every_compaction = scrub_every;
+            WarmCore::new(256, Some(dir.display().to_string()), Some(config))
+        };
+        let core = open()?;
+        for n in 0..20 {
+            add(
+                &core,
+                &format!("d{n:02}"),
+                &format!("keepword text number{n}"),
+            )?;
+        }
+        core.compact()?;
+        drop(core);
+        let core = open()?;
+        assert!(core.documents.read().has_base(), "served from a checkpoint");
+        Ok(core)
+    }
+
+    /// The files of `dir`, held open so that they can be read once unlinked.
+    fn hold(dir: &std::path::Path) -> Vec<std::fs::File> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| std::fs::File::open(entry.unwrap().path()).unwrap())
+            .collect()
+    }
+
+    fn holds(files: &mut [std::fs::File], needle: &str) -> bool {
+        use std::io::{Read, Seek};
+        files.iter_mut().any(|file| {
+            let mut bytes = Vec::new();
+            file.rewind().unwrap();
+            file.read_to_end(&mut bytes).unwrap();
+            bytes.windows(needle.len()).any(|w| w == needle.as_bytes())
+        })
+    }
+
+    fn assert_readable(core: &WarmCore, ids: std::ops::Range<usize>) -> Result<()> {
+        for n in ids {
+            let text = core.get_document(&format!("d{n:02}"))?.unwrap().text;
+            assert_eq!(text.as_deref(), Some(&*format!("keepword text number{n}")));
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_compaction_overwrites_a_served_checkpoint_only_after_leaving_it() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let core = served(dir.path(), true)?;
+        let mut old = hold(&core.arena.data_dir());
+        assert!(holds(&mut old, "number7"));
+        core.compact_impl(
+            || add(&core, "tail", "written meanwhile").unwrap(),
+            || {},
+            false,
+            &JobState::foreground(),
+        )?;
+        assert_readable(&core, 0..20)?;
+        assert!(!holds(&mut old, "number7"), "the old generation is zeroed");
+        core.compact()?;
+        assert_readable(&core, 0..20)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_purge_begun_during_a_compaction_overwrites_the_served_generation_itself() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let core = served(dir.path(), false)?;
+        let mut old = hold(&core.arena.data_dir());
+        let mut ticket = None;
+        core.compact_impl(
+            || {
+                ticket = Some(core.mark_purge_pending().unwrap());
+                core.delete_document("d00").unwrap();
+            },
+            || {},
+            false,
+            &JobState::foreground(),
+        )?;
+        assert_readable(&core, 1..20)?;
+        assert!(holds(&mut old, "number7"), "still served, so not zeroed");
+        core.finish_purge(ticket.unwrap())?;
+        assert!(!holds(&mut old, "number"), "the purge zeroed it");
+        assert_eq!(core.purge_status().pending, 0);
+        assert_readable(&core, 1..20)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cancelled_compaction_overwrites_what_it_staged_while_a_purge_waits() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut config = WarmConfig::unencrypted();
+        config.document_checkpoint.enabled = false;
+        let path = Some(dir.path().display().to_string());
+        let core = WarmCore::new(256, path, Some(config))?;
+        add(&core, "secret", "forgettable")?;
+        add(&core, "kept", "retained")?;
+        core.compact()?;
+        let live = core.arena.data_dir();
+        let job = JobState::foreground();
+        // The journal stores a word as its stem and ending.
+        let (mut staged, mut ticket) = (Vec::new(), None);
+        let stopped = core.compact_impl(
+            || {},
+            || {
+                for entry in std::fs::read_dir(live.parent().unwrap()).unwrap() {
+                    let path = entry.unwrap().path();
+                    let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                    if name.starts_with("gen-") && path != live {
+                        staged.extend(hold(&path));
+                    }
+                }
+                assert!(holds(&mut staged, "forgett"), "it was staged");
+                ticket = Some(core.mark_purge_pending().unwrap());
+                core.delete_document("secret").unwrap();
+                job.request_cancel();
+            },
+            false,
+            &job,
+        );
+        assert!(stopped.is_err(), "the compaction was cancelled");
+        assert!(!holds(&mut staged, "forgett"), "the staged copy is zeroed");
+        core.finish_purge(ticket.unwrap())?;
+        assert!(core.get_document("kept")?.is_some());
+        Ok(())
+    }
+
+    /// What a document holds beside its text counts too: together these exceed a frame's limit.
+    #[test]
+    fn compaction_splits_documents_with_large_metadata() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let open = || {
+            WarmCore::new(
+                256,
+                Some(dir.path().display().to_string()),
+                Some(crate::core::WarmConfig::unencrypted()),
+            )
+        };
+        let core = open()?;
+        let note = "n".repeat(60_000);
+        for batch in 0..10 {
+            let documents = (0..100)
+                .map(|i| {
+                    serde_json::from_value(serde_json::json!({
+                        "id": format!("d{batch}-{i}"), "text": "short", "metadata": {"note": note},
+                    }))
+                })
+                .collect::<serde_json::Result<Vec<_>>>()?;
+            core.memorize_documents(documents)?;
+        }
+        core.compact()?;
+        drop(core);
+        let stored = open()?.get_document("d9-99")?.unwrap();
+        assert_eq!(stored.metadata["note"], serde_json::json!(note));
+        Ok(())
+    }
+
+    /// Documents share compaction frames up to the byte limit, one over it has its own, and all
+    /// of them read back.
+    #[test]
+    fn compaction_groups_documents_into_frames() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let open = || {
+            WarmCore::new(
+                256,
+                Some(dir.path().display().to_string()),
+                Some(crate::core::WarmConfig::unencrypted()),
+            )
+        };
+        let text = |i: usize| match i {
+            7 => format!(
+                "large {}",
+                "words that repeat ".repeat(FRAME_GROUP_BYTES / 18 + 1)
+            ),
+            _ => format!("document {i} shares most of its words with the others"),
+        };
+        let core = open()?;
+        for i in 0..40 {
+            core.memorize_document(serde_json::from_value(
+                serde_json::json!({"id": format!("d{i}"), "text": text(i)}),
+            )?)?;
+        }
+        core.delete_document("d3")?;
+        let read = |core: &WarmCore| -> anyhow::Result<Vec<_>> {
+            (0..40)
+                .map(|i| {
+                    Ok(core
+                        .get_document(&format!("d{i}"))?
+                        .map(|d| (d.text, d.chunk_count)))
+                })
+                .collect()
+        };
+        let stored = read(&core)?;
+        let before = core.arena.stats().used_bytes;
+        core.compact()?;
+        assert!(core.arena.stats().used_bytes < before);
+        let (mut offset, mut frames) = (0, 0);
+        while offset < core.arena.stats().used_bytes {
+            offset = core.arena.next_offset(offset)?;
+            frames += 1;
+        }
+        assert!((2..=3).contains(&frames), "{frames} frames");
+        drop(core);
+        let core = open()?;
+        assert!(read(&core)? == stored);
+        assert!(stored[3].is_none() && stored[7].is_some());
         Ok(())
     }
 }

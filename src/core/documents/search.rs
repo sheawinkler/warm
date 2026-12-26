@@ -4,7 +4,7 @@
 use super::postings::{PostingList, Postings};
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     sync::Arc,
 };
 
@@ -15,13 +15,26 @@ use serde_json::Value;
 use super::dense::DenseIndex;
 use super::image::{MetadataCache, ServingImage};
 use super::lexical::{LexicalHit, LexicalResults};
-use super::overlay::Overlaid;
+use super::overlay::{Gathered, Overlaid};
 use super::screen::ScreenTable;
 use super::{
     matches_document_metadata, normalize_embedding, query_words_both, terms_with, top_ranked,
     Analyzer, Bm25, DocumentResult, DocumentStore, Embedding, ScreenBound, SearchOptions,
     StoredChunk, StoredDocument, MAX_DOCUMENT_BYTES,
 };
+
+/// The rank constant of reciprocal rank fusion.
+const RRF_RANK: f64 = 60.0;
+
+/// What a score of a list whose best is `high` and last is `low` adds to a blended score.
+fn blend_share(value: f64, high: f64, low: f64, weight: f64) -> f64 {
+    let normalized = if high > low {
+        (value - low) / (high - low)
+    } else {
+        1.0
+    };
+    weight * normalized
+}
 
 pub(crate) struct PreparedSearch {
     filters: SearchOptions,
@@ -37,14 +50,30 @@ pub(crate) struct PreparedSearch {
     lexical_only: bool,
     unfiltered: bool,
     bm25: Bm25,
+    /// Documents the search treats as absent, from its statistics too: scores equal those of
+    /// the same search restricted to every other document.
+    excluded: Option<Arc<HashSet<String>>>,
 }
 
 impl PreparedSearch {
+    pub(crate) fn excluding(mut self, ids: Option<&Arc<HashSet<String>>>) -> Self {
+        if let Some(ids) = ids.filter(|ids| !ids.is_empty()) {
+            self.excluded = Some(Arc::clone(ids));
+            // `lexical_only` stays: its captures leave the excluded slots out themselves.
+            self.unfiltered = false;
+        }
+        self
+    }
+
     fn matches(&self, document: &StoredDocument) -> bool {
         self.filters
             .document_ids
             .as_ref()
             .is_none_or(|ids| ids.binary_search(&document.id).is_ok())
+            && self
+                .excluded
+                .as_ref()
+                .is_none_or(|ids| !ids.contains(&document.id))
             && matches_document_metadata(document, &self.filters)
     }
 }
@@ -230,6 +259,9 @@ struct CapturedQuery {
     /// Set when the capture already scored the query (an unfiltered lexical query): `chunks`
     /// are then its top `limit` lexical chunks, best first, and these their BM25 scores.
     lexical_scores: Option<Vec<f64>>,
+    /// The last score of the lexical list when `chunks` hold only the part of it that can be
+    /// returned ([`keep_returned`]): a blend still scales by the whole list.
+    lexical_floor: Option<f64>,
     /// Set by [`capture_screened`]: the chunks are already the screen's survivors, and a lexical score that is NaN
     /// (the chunk is outside the lexical list) is computed only if the chunk is returned.
     screened: Option<Box<ScreenedLexical>>,
@@ -318,6 +350,12 @@ pub(crate) fn validate_search(
             .as_ref()
             .and_then(Value::as_object)
             .is_none_or(|filter| filter.is_empty());
+    // Reciprocal rank fusion of the lexical list alone keeps its order, so the hits are its first
+    // `k`. A weight whose reciprocals are subnormal could tie neighboring ranks.
+    let rank_only = rrf
+        && embedding.is_none()
+        && (lexical_weight / (RRF_RANK + limit as f64 + 1.0)).is_normal();
+    let limit = if rank_only { k } else { limit };
     let lexical_only = unfiltered && (embedding.is_none() || semantic_weight == 0.0);
     let bm25 = Bm25::from_options(options)?;
     let document_ids = options.document_ids.as_ref().map(|ids| {
@@ -344,6 +382,7 @@ pub(crate) fn validate_search(
         lexical_only,
         unfiltered,
         bm25,
+        excluded: None,
     })
 }
 
@@ -384,6 +423,6 @@ pub(super) use self::capture::{
 use self::execute::*;
 pub(crate) use self::execute::{execute_search, rank_search, read_ranked};
 use self::rank::*;
-pub(super) use self::rank::{weigh_list, WEIGH_BLOCK};
+pub(super) use self::rank::{rank_listed, weigh_list, WEIGH_BLOCK};
 use self::source::*;
 pub(super) use self::source::{LexicalSource, PostingSet, StoredWeights};

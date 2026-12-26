@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyDict};
+use pyo3::types::{PyAny, PyBytes, PyDict};
 use serde_json::Value;
 
 use pyo3::create_exception;
@@ -214,6 +214,7 @@ impl PyWarm {
         experience_form_state: bool,
         master_key_path: Option<String>,
         meaning_enabled: bool,
+        scrub_every_compaction: bool,
     ) -> PyResult<Self> {
         if embedder.is_some() && embedding_dimensions.is_some() {
             return Err(super::value_err(
@@ -224,6 +225,7 @@ impl PyWarm {
         config.experience.form_state = experience_form_state;
         config.security.master_key_file = master_key_path;
         config.meaning.enabled = meaning_enabled;
+        config.scrub_every_compaction = scrub_every_compaction;
         #[cfg(feature = "local-embed")]
         let mut text_embedder = None;
         if let Some(embedder) = embedder {
@@ -279,6 +281,9 @@ impl PyWarm {
     /// `experience_form_tables`); off, that text is not parsed but is still refused over
     /// 4 MiB.
     ///
+    /// `scrub_every_compaction` zeroes and syncs every file the store retires before unlinking
+    /// it, at every compaction and checkpoint.
+    ///
     /// `master_key_path` is the file holding the master key of an encrypted store; it falls
     /// back to `WARM_MASTER_KEY_PATH`, then `<path>/master.key`. A new store creates it (mode
     /// 0600); an existing store refuses a missing or different key.
@@ -289,7 +294,7 @@ impl PyWarm {
     #[pyo3(signature = (
         dimensions=16384, path=None, *, embedder=None, embedding_dimensions=None,
         embedding_model="external", embedding_revision="1", experience_form_state=true,
-        master_key_path=None, meaning_enabled=false
+        master_key_path=None, meaning_enabled=false, scrub_every_compaction=false
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -303,6 +308,7 @@ impl PyWarm {
         experience_form_state: bool,
         master_key_path: Option<String>,
         meaning_enabled: bool,
+        scrub_every_compaction: bool,
     ) -> PyResult<Self> {
         Self::build(
             py,
@@ -316,6 +322,7 @@ impl PyWarm {
             experience_form_state,
             master_key_path,
             meaning_enabled,
+            scrub_every_compaction,
         )
     }
 
@@ -326,7 +333,7 @@ impl PyWarm {
     #[pyo3(signature = (
         dimensions=16384, path=None, *, embedder=None, embedding_dimensions=None,
         embedding_model="external", embedding_revision="1", experience_form_state=true,
-        master_key_path=None, meaning_enabled=false
+        master_key_path=None, meaning_enabled=false, scrub_every_compaction=false
     ))]
     #[allow(clippy::too_many_arguments)]
     fn open_read_only(
@@ -340,6 +347,7 @@ impl PyWarm {
         experience_form_state: bool,
         master_key_path: Option<String>,
         meaning_enabled: bool,
+        scrub_every_compaction: bool,
     ) -> PyResult<Self> {
         Self::build(
             py,
@@ -353,7 +361,14 @@ impl PyWarm {
             experience_form_state,
             master_key_path,
             meaning_enabled,
+            scrub_every_compaction,
         )
+    }
+
+    /// The store's security configuration. A store encrypted under a master key also reports
+    /// `keyBesideData`: whether the key is inside the store directory.
+    fn security_status<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        to_py(py, &self.core()?.security_status())
     }
 
     /// True for a store opened with `open_read_only`.
@@ -497,15 +512,110 @@ impl PyWarm {
     /// atomic unit: after a crash or in a read-only reader, all of it is visible or none.
     /// Operations apply in order; if any is invalid nothing is applied. 1..=4096 operations.
     /// Returns `[{"op": "memorize", "chunks": n}, {"op": "delete", "existed": bool}, ...]`.
+    ///
+    /// `bookmark`, at most 1024 opaque bytes, becomes the store's bookmark in the same unit; with
+    /// one, `ops` may be empty. Releases up to 0.8.2 refuse to open a store that has a bookmark.
+    #[pyo3(signature = (ops, bookmark=None))]
     fn write_batch<'py>(
         &self,
         py: Python<'py>,
         ops: &Bound<'py, PyAny>,
+        bookmark: Option<Vec<u8>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let ops: Vec<crate::core::engine::BatchOp> = typed(py, ops)?;
         let core = self.core()?;
-        let results = py.detach(|| core.write_batch(ops)).map_err(err)?;
+        let results = py
+            .detach(|| match &bookmark {
+                Some(bookmark) => core.write_batch_bookmarked(ops, &Default::default(), bookmark),
+                None => core.write_batch(ops),
+            })
+            .map_err(err)?;
         to_py(py, &serde_json::to_value(results).map_err(err)?)
+    }
+
+    /// Up to `limit` documents with ids at or after `start`, in id order. Resume after id `X`
+    /// with `start=X + "\0"`.
+    #[pyo3(signature = (start=None, limit=100))]
+    fn list_documents<'py>(
+        &self,
+        py: Python<'py>,
+        start: Option<&str>,
+        limit: usize,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let core = self.core()?;
+        let records = py
+            .detach(|| core.list_documents(start, limit))
+            .map_err(err)?;
+        to_py(py, &serde_json::to_value(records).map_err(err)?)
+    }
+
+    /// Deletes a vector stored by `memorize_vector` or a triplet; returns whether it existed.
+    fn delete(&self, py: Python<'_>, id: &str) -> PyResult<bool> {
+        let core = self.core()?;
+        py.detach(|| core.delete(id)).map_err(err)
+    }
+
+    /// Writes all state to durable storage.
+    fn flush(&self, py: Python<'_>) -> PyResult<()> {
+        let core = self.core()?;
+        py.detach(|| core.flush()).map_err(err)
+    }
+
+    /// Rewrites the journal without superseded and deleted records.
+    fn compact(&self, py: Python<'_>) -> PyResult<()> {
+        let core = self.core()?;
+        py.detach(|| core.compact()).map_err(err)
+    }
+
+    /// Trains the document vector index now instead of at its configured threshold.
+    fn train_document_index(&self, py: Python<'_>) -> PyResult<()> {
+        let core = self.core()?;
+        py.detach(|| core.train_document_index()).map_err(err)
+    }
+
+    /// Trains any vector index whose configured threshold has been reached. Returns the index
+    /// status.
+    fn maintain_indices<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let core = self.core()?;
+        let status = py.detach(|| core.maintain_indices()).map_err(err)?;
+        to_py(py, &serde_json::to_value(status).map_err(err)?)
+    }
+
+    /// Which vector indexes are trained, and which are due.
+    fn index_status<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let status = self.core()?.index_status();
+        to_py(py, &serde_json::to_value(status).map_err(err)?)
+    }
+
+    /// Format version, segment count and bytes used by the store.
+    fn storage_health<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let health = self.core()?.storage_health();
+        to_py(py, &serde_json::to_value(health).map_err(err)?)
+    }
+
+    /// How a vector query for `text` would be routed, without running it.
+    #[pyo3(signature = (text, k=10))]
+    fn explain_query<'py>(
+        &self,
+        py: Python<'py>,
+        text: &str,
+        k: u32,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let core = self.core()?;
+        let query = core.try_encode_text(text).map_err(err)?;
+        to_py(
+            py,
+            &serde_json::to_value(core.explain_query(&query, k)).map_err(err)?,
+        )
+    }
+
+    /// The bookmark of the last committed batch that had one, or `None`. Read it before the
+    /// documents: they then reflect at least the batches up to it. A purge that leaves no
+    /// documents clears it.
+    fn bookmark<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyBytes>>> {
+        let core = self.core()?;
+        let bookmark = py.detach(|| core.bookmark());
+        Ok(bookmark.map(|bookmark| PyBytes::new(py, &bookmark)))
     }
 
     /// Hybrid lexical (BM25) and semantic search over the documents. `options` takes `k`,

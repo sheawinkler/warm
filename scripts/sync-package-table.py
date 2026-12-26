@@ -49,7 +49,8 @@ NOTES = (
 
 # README path -> key of the package it is published as
 READMES = {
-    "README.md": "warm-memory",
+    "README.md": "warm-rust",
+    "npm/README.md": "warm-memory",
     "bindings/js/warm-sdk/README.md": "warm-sdk-npm",
     "integrations/mcp/npm/README.md": "warm-mcp-npm",
     "integrations/claude-memory-tool/typescript/README.md": "warm-claude-tool-npm",
