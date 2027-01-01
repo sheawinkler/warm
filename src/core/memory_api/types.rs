@@ -150,6 +150,10 @@ pub struct RememberInput {
     pub supersedes: Option<Vec<String>>,
     /// Entities the fact mentions; matched exactly by `RecallOptions::entities`.
     pub entities: Option<Vec<String>>,
+    /// Other names for `subject`, such as a nickname or initials. `followLinks` takes any of
+    /// them, in any fact, for the subject for as long as this fact is stored. Needs `subject`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aliases: Option<Vec<String>>,
     /// Caller metadata (a JSON object); exact top-level matches work as recall filters.
     /// The key `_mem` is reserved.
     pub metadata: Option<Value>,
@@ -264,6 +268,12 @@ pub struct RecallOptions {
     /// results are returned.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub order: Option<RecallOrder>,
+    /// Also ranks the facts whose subject a top result lists in `entities` or names in its text,
+    /// up to two links away; off by default. A result this raised names the fact that led to it
+    /// in `linkedFrom`. It needs facts stored with a `subject`, and does nothing with
+    /// `minSemanticScore`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub follow_links: Option<bool>,
 }
 
 /// Which candidates of a budgeted recall repeat an included one. Facts of different subject,
@@ -468,6 +478,9 @@ pub struct Recalled {
     pub valid_to: Option<Millis>,
     pub subject: Option<String>,
     pub entities: Vec<String>,
+    /// Other names this fact gives its subject.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
     pub supersedes: Vec<String>,
     pub superseded_by: Vec<String>,
     /// The caller's metadata, without the reserved `_mem` key.
@@ -480,6 +493,10 @@ pub struct Recalled {
     /// Present in a budgeted recall.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub packed: Option<PackedResult>,
+    /// With `followLinks`: the fact whose link raised this one. The link is an inference about
+    /// relevance; the fact itself is stored as given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_from: Option<String>,
 }
 
 #[cfg_attr(feature = "server", derive(schemars::JsonSchema))]
@@ -573,6 +590,9 @@ pub struct FactRecord {
     pub effective_from: Millis,
     pub subject: Option<String>,
     pub entities: Vec<String>,
+    /// Other names this fact gives its subject.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
     pub supersedes: Vec<String>,
     pub superseded_by: Vec<String>,
     pub metadata: Value,

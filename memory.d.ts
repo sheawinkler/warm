@@ -91,6 +91,8 @@ export interface RememberInput {
   /** Ids of facts this one replaces. They are kept as history. */
   supersedes?: string[]
   entities?: string[]
+  /** Other names for `subject`, which `followLinks` takes for it. Needs `subject`. */
+  aliases?: string[]
   /** Caller metadata; the key `_mem` is reserved. */
   metadata?: Record<string, unknown>
   embedding?: number[]
@@ -145,6 +147,11 @@ export interface RecallOptions {
   neighbors?: boolean
   /** Default `relevance`. */
   order?: RecallOrder
+  /**
+   * Also rank the facts whose `subject` a top result lists in `entities` or names in its text,
+   * up to two links away. Off by default.
+   */
+  followLinks?: boolean
 }
 
 export type RecallOrder = 'relevance' | 'chronological'
@@ -239,6 +246,8 @@ export interface Recalled {
   validTo: number | null
   subject: string | null
   entities: string[]
+  /** Other names this fact gives its subject. */
+  aliases?: string[]
   supersedes: string[]
   supersededBy: string[]
   metadata: Record<string, unknown>
@@ -247,6 +256,8 @@ export interface Recalled {
   turn?: TurnView
   /** Present in a budgeted recall. */
   packed?: PackedResult
+  /** With `followLinks`: the fact whose link raised this one. */
+  linkedFrom?: string
 }
 
 export interface FactRecord {
@@ -260,6 +271,8 @@ export interface FactRecord {
   effectiveFrom: number
   subject: string | null
   entities: string[]
+  /** Other names this fact gives its subject. */
+  aliases?: string[]
   supersedes: string[]
   supersededBy: string[]
   metadata: Record<string, unknown>

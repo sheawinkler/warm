@@ -104,6 +104,37 @@ The MCP server takes `session_id`, `start_position` and `turns` (`role`, `text`,
 `search`, where scores are divided by the largest weight and `min_score` applies to the result.
 It keeps its own representation: turns written over MCP are not memory-API facts.
 
+### Following links
+
+`recall` with `followLinks: true` also ranks facts that connect to the top results. When a result
+lists a name in `entities`, or its text contains it, the facts whose `subject` is that name are
+considered too, and the facts those lead to. This helps with questions that need several facts, such
+as "who is married to the director of Solaris?", where the second fact shares no word with the
+question.
+
+- It needs facts stored with a `subject`; without one nothing changes. Names in text match a stored
+  subject as whole words, up to eight words long, in the first 4 KB.
+- A name of two or more words matches whatever its case, accents or punctuation: "ann-lee" is Ann Lee.
+  A name of one word must match exactly and have at least three characters, so that "will" is not
+  taken for Will.
+- For other names, store `aliases` with any fact about the subject: `{ subject: "Ann Lee", aliases:
+  ["Dr. Lee", "Annie"] }`. They apply to every fact, and last as long as the fact that gave them.
+  WARM does not guess them: taking a last name for the only person who has it made results worse in
+  tests.
+- List names in text written without spaces in `entities`.
+- It is a trade. In tests on Wikipedia passages it found every needed passage in the top 10 for 8 to
+  43 more multi-step questions in 100. With embeddings it also lost 0.7 single-fact questions in 100
+  (interval 0.2 to 1.2); with word search alone there was no measurable loss. Turn it on
+  for connected questions.
+- A result raised by a link names the fact that led to it in `linkedFrom`. The link is a guess about
+  relevance. The fact is one you stored, returned as you stored it.
+- Linked facts pass the same filters, time and history rules as other results, and count toward `k`
+  or `tokenBudget`. Replaced and forgotten facts neither come back nor lead anywhere.
+- An entity with more than 64 facts, such as the user in a personal store, is not followed.
+- Nothing extra is stored. The search considers `candidateLimit` (default 200) candidates, so it
+  costs milliseconds more than a plain recall.
+- `minSemanticScore` turns it off, because a linked fact has no semantic score.
+
 ### Token budget
 
 `recall` with `tokenBudget` (1 to 200,000) returns as much evidence as fits in that many tokens

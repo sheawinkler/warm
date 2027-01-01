@@ -34,13 +34,13 @@ const turnRole: Check = value => { v.choice(value, 'turn role', ['user', 'assist
 const turnView = shape({ sessionId: text, position: count, role: turnRole, previousId: optional(text), nextId: optional(text) })
 const factFields = {
   id: text, text: maybe(text), status, ingestTime: maybe(millis), eventTime: maybe(millis),
-  validFrom: maybe(millis), validTo: maybe(millis), subject: maybe(text), entities: strings,
+  validFrom: maybe(millis), validTo: maybe(millis), subject: maybe(text), entities: strings, aliases: optional(strings),
   supersedes: strings, supersededBy: strings, metadata: anything, turn: optional(turnView),
 }
 const fact = shape({ ...factFields, effectiveFrom: millis })
 const passage = shape({ startByte: count, endByte: count, startUtf16: count, endUtf16: count, startChar: count, endChar: count })
 const packedResult = shape({ tokens: count, passage: optional(passage), neighborOf: optional(text) })
-const recalled = shape({ ...factFields, score: numeric, sourceUri: maybe(text), explanation: maybe(explanation), packed: optional(packedResult) })
+const recalled = shape({ ...factFields, score: numeric, sourceUri: maybe(text), explanation: maybe(explanation), packed: optional(packedResult), linkedFrom: optional(text) })
 const packing = shape({
   tokenBudget: count, tokensUsed: count, estimator: text, candidates: count, coverage: optional(numeric), topSemanticScore: optional(numeric),
   cut: optional(list(shape({ id: text, reason: text, tokens: count, duplicateOf: optional(text) }))),
