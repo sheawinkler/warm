@@ -51,7 +51,7 @@ def check(binary):
                 ("capabilities", {"contractVersion": 1}),
                 ("remember", {"id": "a", "text": "alpha memory"}),
                 ("remember", {"facts": [{"id": "b", "text": "beta memory", "subject": "topic",
-                                          "entities": ["e"], "metadata": {"role": "test"}}]}),
+                                          "entities": ["e"], "aliases": ["A. S."], "metadata": {"role": "test"}}]}),
                 ("recall", {"query": "memory", "history": "all", "explain": True, "k": 10}),
                 ("remember", {"sessionId": "s", "startPosition": 1, "turns": [
                     {"role": "user", "text": "gamma memory", "eventTime": 1},
@@ -61,7 +61,7 @@ def check(binary):
                 ("recall", {"query": "memory", "roles": ["user", "tool"], "explain": True,
                             "roleWeights": {"user": 2}}),
                 ("recall", {"query": "memory", "tokenBudget": 500, "passageTokens": 32, "dedupe": True,
-                            "neighbors": True, "order": "chronological", "explain": True}),
+                            "neighbors": True, "followLinks": True, "order": "chronological", "explain": True}),
                 ("explain", {"query": "alpha", "id": "a", "tokenBudget": 1}),
                 ("get", {"id": "t"}),
                 ("explain", {"query": "alpha", "id": "a", "history": "all"}),

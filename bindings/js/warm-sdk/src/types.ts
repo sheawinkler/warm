@@ -167,6 +167,8 @@ export interface RememberOptions extends RequestOptions {
   subject?: string | null
   supersedes?: readonly string[] | null
   entities?: readonly string[] | null
+  /** Other names for `subject`, which `followLinks` takes for it. Needs `subject`. */
+  aliases?: readonly string[] | null
   metadata?: JsonObject | null
   embedding?: readonly number[] | null
   sourceUri?: string | null
@@ -204,6 +206,11 @@ export interface RecallOptions extends RequestOptions {
   /** Add adjacent turns while budget remains. Needs `tokenBudget`. */
   neighbors?: boolean | null
   order?: 'relevance' | 'chronological' | null
+  /**
+   * Also rank the facts whose `subject` a top result lists in `entities` or names in its text,
+   * up to two links away. Off by default.
+   */
+  followLinks?: boolean | null
 }
 export type ExplainOptions = RecallOptions
 export type PackReason = 'rank' | 'density' | 'neighbor' | 'over-budget' | 'duplicate' | 'limit' | 'no-text' | 'not-candidate'
@@ -274,6 +281,8 @@ export interface FactRecord {
   effectiveFrom: number
   subject?: string | null
   entities: string[]
+  /** Other names this fact gives its subject. */
+  aliases?: string[]
   supersedes: string[]
   supersededBy: string[]
   metadata: JsonValue
@@ -285,6 +294,8 @@ export interface Recalled extends Omit<FactRecord, 'effectiveFrom'> {
   explanation?: Explanation | null
   /** Present in a budgeted recall. */
   packed?: PackedResult
+  /** With `followLinks`: the fact whose link raised this one. */
+  linkedFrom?: string
 }
 export type ForgetScope =
   | { kind: 'ids'; ids: readonly string[] }
