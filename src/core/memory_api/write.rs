@@ -402,6 +402,15 @@ impl Memory {
             .as_deref()
             .map(|s| label(s, "subject"))
             .transpose()?;
+        let mut aliases = Vec::new();
+        for alias in input.aliases.iter().flatten() {
+            push_unique(&mut aliases, label(alias, "alias")?);
+        }
+        check!(
+            aliases.is_empty() || input.subject.is_some(),
+            "aliases need a subject"
+        );
+        check!(aliases.len() <= MAX_LABELS, "at most {MAX_LABELS} aliases");
         let mut entities = Vec::new();
         for entity in input.entities.iter().flatten() {
             push_unique(&mut entities, label(entity, "entity")?);
@@ -470,6 +479,10 @@ impl Memory {
                 position.as_bytes(),
                 turn.role.name().as_bytes(),
             ]);
+        }
+        let other_names = aliases.join("\u{1}");
+        if !aliases.is_empty() {
+            parts.extend([b"aliases".as_slice(), other_names.as_bytes()]);
         }
         let hash = stable_hash(&parts);
         let id = match input.id.as_deref() {
@@ -629,6 +642,7 @@ impl Memory {
             supersedes,
             superseded_by,
             entities,
+            aliases,
             hash: Some(hash),
             turn: input.turn.clone(),
         };
@@ -664,7 +678,8 @@ impl Memory {
     }
 
     /// Removes facts. Idempotent: repeating a call removes nothing more. Removal is one
-    /// journal transaction per 4096 facts, so a crash between transactions leaves a prefix
+    /// journal transaction per 4096 facts (1024 with auditing on, which commits one audit
+    /// record per fact in the same transaction), so a crash between transactions leaves a prefix
     /// removed and the same call finishes the rest.
     ///
     /// Without `include_chain` only the matched facts go, and a removed successor makes its
@@ -801,24 +816,25 @@ impl Memory {
             revision = revision.wrapping_add(1);
             commits += 1;
         }
-        for batch in forgotten.chunks(MAX_BATCH) {
-            if !self.core.change_memory_documents(
-                Vec::new(),
-                batch,
-                revision,
-                self.encode_mode(),
-            )? {
+        // The text is still erased when the audit log cannot be written; the error comes last.
+        let mut undelivered = None;
+        for batch in forgotten.chunks(self.core.forget_batch()) {
+            let Some(done) = self.core.forget_memory_documents(batch, revision)? else {
                 return Ok(None);
-            }
+            };
             completed.extend(batch.iter().cloned());
-            revision = revision.wrapping_add(1);
-            commits += 1;
+            revision = revision.wrapping_add(done.advanced);
+            commits += done.advanced;
+            undelivered = done.undelivered;
+            if undelivered.is_some() {
+                break;
+            }
         }
         crate::core::error::after_commit(
             "forgotten-text synchronization",
             self.core.sync_text_segment(),
         )?;
-        if rewrites.is_empty() {
+        if rewrites.is_empty() && undelivered.is_none() {
             self.settle(before, commits, |index| {
                 for (id, stamp) in &stamps {
                     index.remove(id, stamp);
@@ -829,11 +845,19 @@ impl Memory {
             self.index.write().revision = None;
         }
         let mut purged = false;
-        if let Some(ticket) = ticket {
-            purged = crate::core::error::after_commit(
+        if ticket.is_none() {
+            if let Some(error) = undelivered {
+                return Err(error);
+            }
+        } else if let Some(ticket) = ticket {
+            let ended = crate::core::error::after_commit(
                 "forgotten-data purge",
                 self.end_purge(ticket, options),
-            )?;
+            );
+            if let Some(error) = undelivered {
+                return Err(error);
+            }
+            purged = ended?;
             if purged {
                 self.index.write().revision = None;
             }

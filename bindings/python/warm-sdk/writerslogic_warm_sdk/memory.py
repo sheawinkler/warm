@@ -14,7 +14,7 @@ milliseconds, and :func:`to_datetime` converts them.
 from __future__ import annotations
 
 import datetime as _dt
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Literal, Mapping, Optional, Sequence, Union
 
 import httpx
@@ -203,6 +203,10 @@ class Recalled:
     #: Set in a budgeted recall: ``tokens``, and for a passage ``passage`` with ``startChar`` and
     #: ``endChar``, the slice of the stored text.
     packed: Optional[Dict[str, Any]] = None
+    #: With ``follow_links``: the fact whose link raised this one.
+    linked_from: Optional[str] = None
+    #: Other names this fact gives its subject.
+    aliases: List[str] = field(default_factory=list)
 
     @classmethod
     def _from(cls, d: Mapping[str, Any]) -> "Recalled":
@@ -225,6 +229,8 @@ class Recalled:
             explanation=Explanation._from(explanation) if explanation else None,
             turn=TurnView._from(d.get("turn")),
             packed=dict(d["packed"]) if d.get("packed") is not None else None,
+            linked_from=d.get("linkedFrom"),
+            aliases=list(d.get("aliases") or ()),
         )
 
 
@@ -260,6 +266,7 @@ class FactRecord:
     superseded_by: List[str]
     metadata: Dict[str, Any]
     turn: Optional[TurnView] = None
+    aliases: List[str] = field(default_factory=list)
 
     @classmethod
     def _from(cls, d: Mapping[str, Any]) -> "FactRecord":
@@ -278,6 +285,7 @@ class FactRecord:
             superseded_by=list(d["supersededBy"]),
             metadata=dict(d["metadata"]),
             turn=TurnView._from(d.get("turn")),
+            aliases=list(d.get("aliases") or ()),
         )
 
 
@@ -355,6 +363,7 @@ def _fact_payload(
     subject: Optional[str],
     supersedes: Optional[Sequence[str]],
     entities: Optional[Sequence[str]],
+    aliases: Optional[Sequence[str]],
     metadata: Optional[Mapping[str, Any]],
     embedding: Optional[Sequence[float]],
     source_uri: Optional[str],
@@ -370,6 +379,7 @@ def _fact_payload(
             "subject": subject,
             "supersedes": list(supersedes) if supersedes is not None else None,
             "entities": list(entities) if entities is not None else None,
+            "aliases": list(aliases) if aliases is not None else None,
             "metadata": dict(metadata) if metadata is not None else None,
             "embedding": list(embedding) if embedding is not None else None,
             "sourceUri": source_uri,
@@ -402,6 +412,7 @@ def _recall_payload(
     dedupe: Union[bool, str, None] = None,
     neighbors: Optional[bool] = None,
     order: Optional[RecallOrder] = None,
+    follow_links: Optional[bool] = None,
 ) -> Dict[str, Any]:
     return _drop_none(
         {
@@ -427,6 +438,7 @@ def _recall_payload(
             "dedupe": dedupe,
             "neighbors": neighbors,
             "order": order,
+            "followLinks": follow_links,
         }
     )
 
@@ -516,6 +528,7 @@ class MemoryClient:
         subject: Optional[str] = None,
         supersedes: Optional[Sequence[str]] = None,
         entities: Optional[Sequence[str]] = None,
+        aliases: Optional[Sequence[str]] = None,
         metadata: Optional[Mapping[str, Any]] = None,
         embedding: Optional[Sequence[float]] = None,
         source_uri: Optional[str] = None,
@@ -531,6 +544,7 @@ class MemoryClient:
             subject=subject,
             supersedes=supersedes,
             entities=entities,
+            aliases=aliases,
             metadata=metadata,
             embedding=self._client.encrypt_vector(list(embedding)) if embedding is not None else None,
             source_uri=source_uri,
@@ -561,6 +575,7 @@ class MemoryClient:
             subject=fact.get("subject"),
             supersedes=fact.get("supersedes"),
             entities=fact.get("entities"),
+            aliases=fact.get("aliases"),
             metadata=fact.get("metadata"),
             embedding=self._client.encrypt_vector(list(embedding)) if embedding is not None else None,
             source_uri=fact.get("source_uri"),
@@ -605,6 +620,7 @@ class MemoryClient:
         dedupe: Union[bool, str, None] = None,
         neighbors: Optional[bool] = None,
         order: Optional[RecallOrder] = None,
+        follow_links: Optional[bool] = None,
     ) -> List[Recalled]:
         """Facts relevant to ``query``, best first. Only facts current now unless ``history`` says otherwise."""
         payload = _recall_payload(
@@ -630,6 +646,7 @@ class MemoryClient:
             dedupe=dedupe,
             neighbors=neighbors,
             order=order,
+            follow_links=follow_links,
         )
         return [Recalled._from(r) for r in self._post("recall", payload)["results"]]
 
@@ -658,6 +675,7 @@ class MemoryClient:
         dedupe: Union[bool, str, None] = None,
         neighbors: Optional[bool] = None,
         order: Optional[RecallOrder] = None,
+        follow_links: Optional[bool] = None,
     ) -> RecallPack:
         """The results that fill ``token_budget``, with the account of the packing."""
         payload = _recall_payload(
@@ -683,6 +701,7 @@ class MemoryClient:
             dedupe=dedupe,
             neighbors=neighbors,
             order=order,
+            follow_links=follow_links,
         )
         return RecallPack._from(self._post("recall", payload))
 
@@ -705,6 +724,7 @@ class MemoryClient:
         dedupe: Union[bool, str, None] = None,
         neighbors: Optional[bool] = None,
         order: Optional[RecallOrder] = None,
+        follow_links: Optional[bool] = None,
     ) -> Explanation:
         """Why ``fact_id`` does or does not come back for ``query``."""
         payload = _recall_payload(
@@ -730,6 +750,7 @@ class MemoryClient:
             dedupe=dedupe,
             neighbors=neighbors,
             order=order,
+            follow_links=follow_links,
         )
         payload["id"] = fact_id
         return Explanation._from(self._post("explain", payload)["explanation"])
@@ -827,6 +848,7 @@ class AsyncMemoryClient:
         subject: Optional[str] = None,
         supersedes: Optional[Sequence[str]] = None,
         entities: Optional[Sequence[str]] = None,
+        aliases: Optional[Sequence[str]] = None,
         metadata: Optional[Mapping[str, Any]] = None,
         embedding: Optional[Sequence[float]] = None,
         source_uri: Optional[str] = None,
@@ -841,6 +863,7 @@ class AsyncMemoryClient:
             subject=subject,
             supersedes=supersedes,
             entities=entities,
+            aliases=aliases,
             metadata=metadata,
             embedding=self._mask(embedding),
             source_uri=source_uri,
@@ -864,6 +887,7 @@ class AsyncMemoryClient:
                 subject=fact.get("subject"),
                 supersedes=fact.get("supersedes"),
                 entities=fact.get("entities"),
+                aliases=fact.get("aliases"),
                 metadata=fact.get("metadata"),
                 embedding=self._mask(fact.get("embedding")),
                 source_uri=fact.get("source_uri"),
@@ -907,6 +931,7 @@ class AsyncMemoryClient:
         dedupe: Union[bool, str, None] = None,
         neighbors: Optional[bool] = None,
         order: Optional[RecallOrder] = None,
+        follow_links: Optional[bool] = None,
     ) -> List[Recalled]:
         payload = _recall_payload(
             query,
@@ -931,6 +956,7 @@ class AsyncMemoryClient:
             dedupe=dedupe,
             neighbors=neighbors,
             order=order,
+            follow_links=follow_links,
         )
         return [Recalled._from(r) for r in (await self._post("recall", payload))["results"]]
 
@@ -959,6 +985,7 @@ class AsyncMemoryClient:
         dedupe: Union[bool, str, None] = None,
         neighbors: Optional[bool] = None,
         order: Optional[RecallOrder] = None,
+        follow_links: Optional[bool] = None,
     ) -> RecallPack:
         payload = _recall_payload(
             query,
@@ -983,6 +1010,7 @@ class AsyncMemoryClient:
             dedupe=dedupe,
             neighbors=neighbors,
             order=order,
+            follow_links=follow_links,
         )
         return RecallPack._from(await self._post("recall", payload))
 
@@ -1005,6 +1033,7 @@ class AsyncMemoryClient:
         dedupe: Union[bool, str, None] = None,
         neighbors: Optional[bool] = None,
         order: Optional[RecallOrder] = None,
+        follow_links: Optional[bool] = None,
     ) -> Explanation:
         payload = _recall_payload(
             query,
@@ -1029,6 +1058,7 @@ class AsyncMemoryClient:
             dedupe=dedupe,
             neighbors=neighbors,
             order=order,
+            follow_links=follow_links,
         )
         payload["id"] = fact_id
         return Explanation._from((await self._post("explain", payload))["explanation"])

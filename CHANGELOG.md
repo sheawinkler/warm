@@ -9,6 +9,21 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) +
 
 `warm-sdk` 0.4.0 and `warm-mcp` 0.1.12 carry the client and MCP changes listed under 0.9.0.
 
+### Added
+
+- `followLinks` recall option (`follow_links` in Python and Rust): also ranks the facts whose subject
+  a top result lists in `entities` or names in its text, up to two links away, and names the fact that
+  led there in `linkedFrom`. Off by default.
+- `aliases` on `remember`: other names for the fact's subject, which `followLinks` takes for it.
+  `followLinks` also ignores case, accents and punctuation in names of two or more words.
+
+### Fixed
+
+- With auditing on, every delete call now writes audit records: `forget`, `delete_document`, batch
+  and vector-record deletes, and forgotten episodes. Records commit in the same transaction as the
+  deletion, except for episodes. An audited batch takes at most 1024 deletes.
+- `forget` erases the text even when the audit log cannot be written, then returns the error.
+
 ### Removed
 
 - The `fast` extra of the Python `warm-sdk`. `pip install "warm-sdk[fast]"` still installs the
