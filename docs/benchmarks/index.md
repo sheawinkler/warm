@@ -40,6 +40,9 @@ The loader downloads `longmemeval_m_cleaned.json` from the
 and checks its SHA-256. Keep the data and per-query rankings out of Git.
 
 As with `memory`, each distinct session ID contributes one document to a shared corpus.
+Both loaders keep the first 4,000 whitespace-separated words per session, including
+speaker labels such as `user:` and `assistant:`. A session can still count as relevant
+even when truncation removes the answer before indexing.
 Relevant sessions come from `answer_session_ids`. M skips questions without relevant sessions
 and [abstentions](https://github.com/xiaowu0162/LongMemEval/blob/9e0b455f4ef0e2ab8f2e582289761153549043fc/README.md#L206) (`_abs`).
 Report retrieval recall separately from per-history question answering.

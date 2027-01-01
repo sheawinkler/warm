@@ -48,6 +48,26 @@ def test_memory_m_is_an_explicit_release_corpus(tmp_path, monkeypatch):
     assert (meta["documents"], meta["queries"], meta["source"]) == (3, 2, textdata.LME_M_URL)
 
 
+def test_memory_m_counts_speaker_labels_toward_the_session_limit(tmp_path, monkeypatch):
+    # Only the order of the final two content words differs between sessions.
+    prefix = "pad " * 3998
+    row = {"question_id": "q", "question": "Which colour?", "answer_session_ids": ["a", "b"],
+           "haystack_session_ids": ["a", "b"],
+           "haystack_sessions": [[{"role": "user", "content": prefix + tail}]
+                                 for tail in ("cobalt pad", "pad cobalt")]}
+    raw = tmp_path / "sample.json"
+    raw.write_text(json.dumps([row]))
+    monkeypatch.setattr(textdata, "DATA", tmp_path)
+    monkeypatch.setattr(textdata, "_fetch", lambda *_: raw)
+    monkeypatch.setattr(textdata, "LME_M_SHA256", hashlib.sha256(raw.read_bytes()).hexdigest())
+
+    folder = textdata.load("memory-m")
+    docs = json.loads((folder / "input.json").read_text())["documents"]
+    assert {d["id"]: d["text"] for d in docs} == {
+        "a": "user: " + prefix + "cobalt", "b": "user: " + prefix + "pad"}
+    assert json.loads((folder / "qrels.json").read_text()) == {"q": {"a": 1, "b": 1}}
+
+
 def test_memory_m_refuses_a_changed_download(tmp_path, monkeypatch):
     raw = tmp_path / "incomplete"
     raw.write_text("[]")
